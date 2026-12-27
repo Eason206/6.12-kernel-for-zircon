@@ -1,0 +1,31 @@
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+@@ -232,6 +232,8 @@
+ 
+ /* struct mtk_pin_soc - the structure that holds SoC-specific data */
+ struct mtk_pin_soc {
++	/* Optional GPIO translation for a separate, banked EINT block. */
++	int (*banked_to_irq)(struct gpio_chip *chip, unsigned int offset);
+ 	const struct mtk_pin_reg_calc	*reg_cal;
+ 	const struct mtk_pin_desc	*pins;
+ 	unsigned int			npins;
+--- a/drivers/pinctrl/mediatek/pinctrl-paris.c
++++ b/drivers/pinctrl/mediatek/pinctrl-paris.c
+@@ -965,7 +965,7 @@
+ 	chip->direction_output	= mtk_gpio_direction_output;
+ 	chip->get		= mtk_gpio_get;
+ 	chip->set		= mtk_gpio_set;
+-	chip->to_irq		= mtk_gpio_to_irq;
++	chip->to_irq		= hw->soc->banked_to_irq ?: mtk_gpio_to_irq;
+ 	chip->set_config	= mtk_gpio_set_config;
+ 	chip->base		= -1;
+ 	chip->ngpio		= hw->soc->npins;
+@@ -1082,7 +1082,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	err = mtk_build_eint(hw, pdev);
++	err = hw->soc->banked_to_irq ? 0 : mtk_build_eint(hw, pdev);
+ 	if (err)
+ 		dev_warn(&pdev->dev,
+ 			 "Failed to add EINT, but pinctrl still can work\n");
