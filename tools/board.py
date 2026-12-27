@@ -85,6 +85,29 @@ def inspect(vendor, overlay, out):
             'unexpected GPIO banks')
     require(prop(label('pio'), 'gpio-ranges', 'u').split()[1:] == ['0','0','203'],
             'unexpected GPIO count')
+    touch = label('spi3') + '/N16U-touch@0'
+    panel = label('dsi0') + '/panel1@0'
+    gpu = label('mali')
+    require(prop(touch, 'compatible') == 'goodix,9916r-spi'
+            and prop(label('spi3'), 'compatible') == 'mediatek,mt6985-spi',
+            'unexpected SPI controller or touch sensor')
+    require(prop(touch, 'iovdd-supply', 'u') == prop(label('mt6368_vibr'), 'phandle', 'u'),
+            'unexpected touch rail')
+    require(prop(touch, 'goodix,irq-flags', 'u') == '2' and
+            prop(touch, 'interrupt-parent', 'u') == prop(label('pio'), 'phandle', 'u'),
+            'unexpected touch interrupt')
+    for key, pin in [('goodix,reset-gpio', '1'), ('goodix,irq-gpio', '96'),
+                     ('goodix,avdd-gpio', '132')]:
+        require(prop(touch, key, 'u').split()[:2] == [prop(label('pio'), 'phandle', 'u'), pin],
+                'unexpected N16U GPIO')
+    require(prop(panel, 'compatible') == 'n16u_42_02_0a_dsc_vdo,lcm'
+            and [prop(touch, 'goodix,panel-max-'+axis, 'u') for axis in 'xy'] == ['1220','2712'],
+            'unexpected panel')
+    require(prop(gpu, 'compatible').split() == ['mediatek,mali','arm,mali-valhall']
+            and prop(gpu, 'interrupt-names').split() == ['GPU','MMU','JOB','EVENT']
+            and prop(gpu, 'protected-memory-allocator', 'u') ==
+                prop(label('gpu_protected_memory_allocator'), 'phandle', 'u'),
+            'unexpected Mali resources')
     ufs = label('ufshci')
     require(prop(ufs, 'compatible') == 'mediatek,mt8183-ufshci', 'unexpected UFS')
     clocks = list(map(int, prop(ufs, 'clocks', 'u').split()))
@@ -121,7 +144,7 @@ def inspect(vendor, overlay, out):
                    ramdisk_bytes=len(ram), skyward=skyward, ko_count=len(modules),
                    load_count=len(load), missing_load=sorted(set(load)-set(modules)),
                    releases=sorted({v[1].split(' ')[0] for v in modules.values()}),
-                   uart=label('uart0'), gpio=label('pio'), ufs=ufs, ufs_clocks=ids,
+                   touch=touch, panel=panel, gpu=gpu, uart=label('uart0'), gpio=label('pio'), ufs=ufs, ufs_clocks=ids,
                    ufs_domain=prop(ufs, 'power-domains', 'u'), vcc=label('mt6363_vemc'))
     (out/'board.json').write_text(json.dumps(summary, indent=2)+'\n')
     return summary

@@ -3,6 +3,7 @@
 import argparse
 import os
 import platform
+import struct
 import subprocess as sp
 from pathlib import Path
 
@@ -19,8 +20,10 @@ def ramdisk(init, modules):
     for directory in ('dev', 'sys', 'proc'):
         add(directory, 0o040755)
     add('dev/console', 0o020600, major=5, minor=1)
+    add('dev/fb0', 0o020600, major=29, minor=0)
+    add('test-zircon_touch_test.ko', 0o100600, (modules.parent/'zircon_touch_test.ko').read_bytes())
     add('zircon-test', 0o100755, init)
-    for mod in ('zsmalloc', 'zram'):
+    for mod in ('zsmalloc', 'zram', 'mali_mgm', 'mali_prot_alloc', 'mali_kbase'):
         path, = modules.rglob(mod+'.ko')
         add('test-'+mod+'.ko', 0o600 | 0o100000, path.read_bytes())
     add('TRAILER!!!', 0)
@@ -36,8 +39,16 @@ def fixture(board):
 
     # Preserve vendor compatible strings, names and clock frequencies.
     # Never use phone register addresses on virt. Reserve scratch RAM instead.
-    nodes = ['''reserved-memory {
+    tag = struct.pack('<QIII', 0x72000000, 1, 6000, 0x1000000) + b'n16u_42_02_0a_dsc_vdo_lcm_drv\0'
+    nodes = ['compatible = "linux,dummy-virt", "mediatek,MT6886";',
+             'chosen { atag,videolfb = [' + tag.hex(' ') + ']; };',
+             '''reserved-memory {
         #address-cells = <2>; #size-cells = <2>; ranges;
+        framebuffer@72000000 {
+            compatible = "mediatek,framebuffer";
+            reg = <0 0x72000000 0 0x1000000>;
+            no-map;
+        };
         scratch@70000000 { reg = <0 0x70000000 0 0x100000>; no-map; };
     };''']
     for label in ('clk26m', 'clk13m', 'clk32k'):
@@ -68,6 +79,15 @@ def fixture(board):
     }};
     vlpcfg: syscon@70020000 {{ compatible = "syscon"; reg = <0 0x70020000 0 0x1000>; }};
     infra: syscon@70021000 {{ compatible = "syscon"; reg = <0 0x70021000 0 0x1000>; }};
+    power-controller@70040000 {{
+        compatible = "mediatek,mt6886-gpusys", "syscon";
+        reg = <0 0x70040000 0 0x1000>;
+        infracfg = <&infra>;
+    }};
+    mali@70050000 {{
+        compatible = "mediatek,mali", "arm,mali-valhall";
+        reg = <0 0x70050000 0 0x1000>;
+    }};
     power-controller@70022000 {{
         compatible = "{get('scpsys', 'compatible').split()[0]}", "syscon";
         reg = <0 0x70022000 0 0x1000>; #power-domain-cells = <1>;
@@ -79,7 +99,9 @@ def fixture(board):
 def run(kernel, probe, board, out):
     out.mkdir(parents=True, exist_ok=True)
     (out/'test.cpio').write_bytes(ramdisk(probe.read_bytes(), kernel.parent/"stage"))
-    (out/'test.dts').write_text(fixture(board))
+    test_dts = (Path(__file__).with_name('virt-zircon.dts').read_text()
+                if str(board) == '-' else fixture(board))
+    (out/'test.dts').write_text(test_dts)
     accel = os.getenv('ACCEL', 'hvf' if platform.system() == 'Darwin' and
                       platform.machine() == 'arm64' else 'tcg')
     cpu = 'max' if accel == 'tcg' else 'host'
@@ -90,8 +112,14 @@ def run(kernel, probe, board, out):
             out/'test.dts'], check=True)
     sp.run(['fdtoverlay', '-i', out/'virt.dtb', '-o', out/'test.dtb', out/'test.dtbo'],
            check=True)
-    for mode in ('off', 'on'):
-        cmd = vm+['-machine', 'virt', '-kernel', kernel, '-dtb', out/'test.dtb',
+    for mode in ('off', 'on', 'bad-fb'):
+        tree = out/'test.dtb'
+        if mode == 'bad-fb':
+            tree = out/'bad-fb.dtb'
+            tree.write_bytes((out/'test.dtb').read_bytes())
+            sp.run(['fdtput', '-t', 'x', tree, '/reserved-memory/framebuffer@72000000',
+                    'reg', '0', '72000000', '0', '00800000'], check=True)
+        cmd = vm+['-machine', 'virt', '-kernel', kernel, '-dtb', tree,
                   '-initrd', out/'test.cpio', '-append',
                   'console=ttyAMA0 rdinit=/zircon-test earlycon=pl011,0x9000000 panic=-1 loglevel=7']
         values = {0x70000354: 0x100000}
@@ -106,11 +134,20 @@ def run(kernel, probe, board, out):
                   'BOUND mt6886-pinctrl', 'MT6886 EINT: 147 routes across 5 banks', 'BOUND mt6886-apmixed', 'BOUND mt6886-vlp',
                   'BOUND mt6886-topckgen', 'UART_HZ 26000000', 'UFS_HZ 26000000',
                   'MAINPLL_HZ 1664000000', 'LOADED /test-zsmalloc.ko',
-                  'LOADED /test-zram.ko', 'ZRAM_BYTES 0']
+                  'LOADED /test-zram.ko', 'ZRAM_BYTES 0',
+                  'N16U_TEST ranges=19520x43392 contacts=2 release=ok crc=ok',
+                  'FB_TEST 1220x2712 bpp=32 last_pixel=ok',
+                  'LOADED /test-mali_mgm.ko', 'LOADED /test-mali_prot_alloc.ko',
+                  'LOADED /test-mali_kbase.ko', 'MFG power not ready at 0x70']
         if mode == 'on':
             checks += ['BOUND mt6886-ufs-handoff', 'UFS_PD on']
         else:
             checks += ['UFS power or bus handoff incomplete']
+        if mode == 'bad-fb':
+            checks.remove('FB_TEST 1220x2712 bpp=32 last_pixel=ok')
+            checks.append('no matching no-map framebuffer reservation')
+            if 'FB_TEST' in log or 'zircon-lkfb: N16U' in log:
+                raise RuntimeError('accepted a mismatched framebuffer')
         missing = [key for key in checks if key not in log]
         if log.count('BOUND clk-mt6886-peri') != 3:
             missing.append('3 peripheral providers')
@@ -119,7 +156,7 @@ def run(kernel, probe, board, out):
         if res.returncode or missing or any(err in log for err in
                                              ('Kernel panic', 'BUG:', 'Oops:', 'WARNING: CPU:')):
             raise RuntimeError(f'power={mode} rc={res.returncode} missing={missing} (see log)')
-        print(f'PASS power={mode}: ARM64 PID 1, GPIO, clocks and handoff checks')
+        print(f'PASS {mode} (QEMU only): PID1, GPIO, clocks, UFS, FB, Goodix, Kbase power guard')
 
 
 if __name__ == '__main__':

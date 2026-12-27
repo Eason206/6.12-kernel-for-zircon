@@ -10,6 +10,9 @@ test -f arch/arm64/configs/gki_defconfig
 if ! patch --dry-run --silent -R -f -p1 < "$port/patches/banked-eint.patch" >/dev/null; then
     patch --forward -p1 < "$port/patches/banked-eint.patch"
 fi
+if ! patch --dry-run --silent -R -f -p1 < "$port/patches/n16u-touch.patch" >/dev/null; then
+    patch --forward -p1 < "$port/patches/n16u-touch.patch"
+fi
 cp -R "$port/kernel/." .
 append_once() {
     if ! grep -qxF "${2%%$'\n'*}" "$1"; then printf '\n%s\n' "$2" >> "$1"; fi
@@ -33,11 +36,16 @@ append_once drivers/pmdomain/mediatek/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF)
 append_once drivers/spmi/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6886-pmif.o'
 append_once drivers/regulator/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6363-vemc.o'
 append_once drivers/pinctrl/mediatek/Makefile 'obj-$(CONFIG_PINCTRL_MT6886) += mt6886-eint.o'
+append_once drivers/gpu/drm/tiny/Kconfig 'config ZIRCON_LKFB
+	bool "MT6886 N16U bootloader framebuffer"
+	depends on ARCH_MEDIATEK && OF_RESERVED_MEM && DRM_SIMPLEDRM=y'
+append_once drivers/gpu/drm/tiny/Makefile 'obj-$(CONFIG_ZIRCON_LKFB) += zircon-lkfb.o'
+append_once drivers/regulator/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6368-zircon.o'
 export KCONFIG_CONFIG="$out/.config"
 bash scripts/kconfig/merge_config.sh -m -O "$out" arch/arm64/configs/gki_defconfig "$port/zircon.config"
 kmake() { make -j"${JOBS:-7}" O="$out" "$@"; }
 kmake olddefconfig
-for opt in ARCH_MEDIATEK ARM64_4K_PAGES PINCTRL_MT6886 COMMON_CLK_MT6886 SERIAL_8250_MT6577 SCSI_UFS_MEDIATEK MT6886_UFS_HANDOFF RESET_TI_SYSCON ANDROID_BINDER_IPC RD_LZ4; do
+for opt in ARCH_MEDIATEK ARM64_4K_PAGES PINCTRL_MT6886 COMMON_CLK_MT6886 SERIAL_8250_MT6577 SCSI_UFS_MEDIATEK MT6886_UFS_HANDOFF RESET_TI_SYSCON ANDROID_BINDER_IPC RD_LZ4 SPI_MT65XX TOUCHSCREEN_GOODIX_BERLIN_SPI DRM_SIMPLEDRM ZIRCON_LKFB FB_DEVICE; do
     grep -qx "CONFIG_$opt=y" "$out/.config" || { echo "Missing $opt" >&2; exit 1; }
 done
 kmake Image modules

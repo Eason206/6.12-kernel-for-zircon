@@ -2065,6 +2065,335 @@
 +	},
 +};
 +builtin_platform_driver(mt6886_vlp);
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -213,3 +213,7 @@
+ 	  * Okaya RH128128T 1.44" 128x128 TFT
+ 
+ 	  If M is selected the module will be called st7735r.
++
++config ZIRCON_LKFB
++	bool "MT6886 N16U bootloader framebuffer"
++	depends on ARCH_MEDIATEK && OF_RESERVED_MEM && DRM_SIMPLEDRM=y
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -16,3 +16,5 @@
+ obj-$(CONFIG_TINYDRM_REPAPER)		+= repaper.o
+ obj-$(CONFIG_TINYDRM_ST7586)		+= st7586.o
+ obj-$(CONFIG_TINYDRM_ST7735R)		+= st7735r.o
++
++obj-$(CONFIG_ZIRCON_LKFB) += zircon-lkfb.o
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/zircon-lkfb.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Hand the N16U scanout from LK to simpledrm. The tag uses little-endian
++ * fields (MiCode tag_videolfb), unlike the surrounding DT cells.
++ */
++#include <linux/ioport.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_data/simplefb.h>
++#include <linux/platform_device.h>
++#include <linux/unaligned.h>
++
++#define ZIRCON_PANEL "n16u_42_02_0a_dsc_vdo_lcm_drv"
++#define ZIRCON_W 1220
++#define ZIRCON_H 2712
++#define ZIRCON_PITCH (ALIGN(ZIRCON_W, 32) * 4)
++
++static const struct simplefb_platform_data lkfb = {
++	.width = ZIRCON_W,
++	.height = ZIRCON_H,
++	.stride = ZIRCON_PITCH,
++	.format = "a8r8g8b8",
++};
++
++static int __init zircon_lkfb_init(void)
++{
++	struct device_node *node;
++	struct reserved_mem *memory;
++	struct platform_device *fb;
++	const u8 *tag;
++	struct resource res;
++	u64 base;
++	u32 len;
++	int bytes;
++
++	if (!of_machine_is_compatible("mediatek,MT6886") || !of_chosen)
++		return 0;
++	tag = of_get_property(of_chosen, "atag,videolfb", &bytes);
++	if (!tag || bytes < 20 + (int)sizeof(ZIRCON_PANEL) ||
++	    get_unaligned_le32(tag + 8) != 1 ||
++	    memcmp(tag + 20, ZIRCON_PANEL, sizeof(ZIRCON_PANEL)))
++		return 0;
++
++	base = get_unaligned_le64(tag);
++	len = get_unaligned_le32(tag + 16);
++	if (!base || !PAGE_ALIGNED(base) || len < ZIRCON_H * ZIRCON_PITCH ||
++	    base > U64_MAX - len)
++		return -EINVAL;
++
++	struct device_node *reserved __free(device_node) =
++		of_find_node_by_path("/reserved-memory");
++	if (!reserved)
++		return -ENODEV;
++	for_each_available_child_of_node(reserved, node) {
++		if (!of_device_is_compatible(node, "mediatek,framebuffer"))
++			continue;
++		memory = of_reserved_mem_lookup(node);
++		if (memory && memory->base == base && memory->size == len &&
++		    of_property_read_bool(node, "no-map") &&
++		    !of_address_to_resource(node, 0, &res) &&
++		    res.start == base && resource_size(&res) == len)
++			break;
++	}
++	if (!node) {
++		pr_warn("zircon-lkfb: no matching no-map framebuffer reservation\n");
++		return -EINVAL;
++	}
++	of_node_put(node);
++	/* Export only one frame. Do not touch DSI, DSC, backlight or regulators. */
++	res = (struct resource)DEFINE_RES_MEM(base, ZIRCON_H * ZIRCON_PITCH);
++	fb = platform_device_register_resndata(NULL, "simple-framebuffer",
++			PLATFORM_DEVID_AUTO, &res, 1, &lkfb, sizeof(lkfb));
++	if (IS_ERR(fb))
++		return PTR_ERR(fb);
++	pr_info("zircon-lkfb: N16U %ux%u, pitch %u\n", lkfb.width, lkfb.height,
++		lkfb.stride);
++	return 0;
++}
++device_initcall(zircon_lkfb_init);
+--- a/drivers/input/touchscreen/goodix_berlin_core.c
++++ b/drivers/input/touchscreen/goodix_berlin_core.c
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/of.h>
++#include <linux/irq.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
+@@ -165,6 +168,9 @@
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct regulator *avdd;
++	struct gpio_desc *avdd_en;
++	bool n16u;
++	u16 max_x, max_y;
+ 	struct regulator *vddio;
+ 	struct gpio_desc *reset_gpio;
+ 	struct touchscreen_properties props;
+@@ -244,6 +250,58 @@
+ 	return -EINVAL;
+ }
+ 
++static int goodix_n16u_resources(struct goodix_berlin_core *cd)
++{
++	struct device *dev = cd->dev;
++	struct pinctrl_state *pins;
++	struct pinctrl *ctrl;
++	u32 trigger;
++	int ret;
++
++	if (!of_machine_is_compatible("mediatek,MT6886") ||
++	    !of_property_present(dev->of_node, "iovdd-supply"))
++		return -ENODEV;
++	cd->vddio = devm_regulator_get(dev, "iovdd");
++	if (IS_ERR(cd->vddio))
++		return PTR_ERR(cd->vddio);
++	ret = regulator_set_voltage(cd->vddio, 1750000, 1800000);
++	if (ret)
++		return ret;
++	ctrl = devm_pinctrl_get_select(dev, "pmx_ts_active");
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++	pins = pinctrl_lookup_state(ctrl, "pmx_ts_spi_mode");
++	if (IS_ERR(pins))
++		return PTR_ERR(pins);
++	ret = pinctrl_select_state(ctrl, pins);
++	if (ret)
++		return ret;
++	cd->reset_gpio = devm_gpiod_get(dev, "goodix,reset", GPIOD_ASIS);
++	if (IS_ERR(cd->reset_gpio))
++		return PTR_ERR(cd->reset_gpio);
++	/* Vendor DT encodes physical levels, Berlin expects logical reset. */
++	if (!gpiod_is_active_low(cd->reset_gpio))
++		gpiod_toggle_active_low(cd->reset_gpio);
++	ret = gpiod_direction_output(cd->reset_gpio, 1);
++	if (ret)
++		return ret;
++	cd->avdd_en = devm_gpiod_get(dev, "goodix,avdd", GPIOD_OUT_LOW);
++	if (IS_ERR(cd->avdd_en))
++		return PTR_ERR(cd->avdd_en);
++	ret = device_property_read_u32(dev, "goodix,irq-flags", &trigger);
++	if (ret || trigger != IRQ_TYPE_EDGE_FALLING)
++		return -EINVAL;
++	return irq_set_irq_type(cd->irq, trigger);
++}
++
++static void goodix_analog_off(struct goodix_berlin_core *cd)
++{
++	if (cd->n16u)
++		gpiod_set_value_cansleep(cd->avdd_en, 0);
++	else
++		regulator_disable(cd->avdd);
++}
++
+ static int goodix_berlin_power_on(struct goodix_berlin_core *cd)
+ {
+ 	int error;
+@@ -254,17 +312,17 @@
+ 		return error;
+ 	}
+ 
+-	/* Vendor waits 3ms for VDDIO to settle */
+-	usleep_range(3000, 3100);
+-
+-	error = regulator_enable(cd->avdd);
+-	if (error) {
+-		dev_err(cd->dev, "Failed to enable avdd: %d\n", error);
+-		goto err_vddio_disable;
+-	}
+-
+-	/* Vendor waits 15ms for IOVDD to settle */
+-	usleep_range(15000, 15100);
++	if (cd->n16u) {
++		usleep_range(30000, 31000);
++		gpiod_set_value_cansleep(cd->avdd_en, 1);
++		usleep_range(30000, 31000);
++	} else {
++		usleep_range(3000, 3100);
++		error = regulator_enable(cd->avdd);
++		if (error)
++			goto err_vddio_disable;
++		usleep_range(15000, 15100);
++	}
+ 
+ 	gpiod_set_value_cansleep(cd->reset_gpio, 0);
+ 
+@@ -282,7 +340,7 @@
+ 
+ err_dev_reset:
+ 	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+-	regulator_disable(cd->avdd);
++	goodix_analog_off(cd);
+ err_vddio_disable:
+ 	regulator_disable(cd->vddio);
+ 	return error;
+@@ -291,7 +349,7 @@
+ static void goodix_berlin_power_off(struct goodix_berlin_core *cd)
+ {
+ 	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+-	regulator_disable(cd->avdd);
++	goodix_analog_off(cd);
+ 	regulator_disable(cd->vddio);
+ }
+ 
+@@ -345,7 +403,22 @@
+ 	ADVANCE_LE16_PARAMS(); /* stylus_freq_num */
+ #undef ADVANCE_LE16_PARAMS
+ 
++	if (offset + sizeof(*misc) + GOODIX_BERLIN_CHECKSUM_SIZE > length)
++		goto invalid_offset;
+ 	misc = (struct goodix_berlin_ic_info_misc *)&data[offset];
++	if (cd->n16u) {
++		/* N16U adds 2 auto-scan addresses plus 16 bytes before the
++		 * firmware-reported X/Y ranges. They are not display pixels.
++		 */
++		offset += sizeof(*misc) + 8 + 16;
++		if (offset + 4 + GOODIX_BERLIN_CHECKSUM_SIZE > length ||
++		    le16_to_cpu(misc->point_struct_len) != sizeof(struct goodix_berlin_touch))
++			goto invalid_offset;
++		cd->max_x = get_unaligned_le16(data + offset);
++		cd->max_y = get_unaligned_le16(data + offset + 2);
++		if (!cd->max_x || !cd->max_y)
++			goto invalid_offset;
++	}
+ 	cd->touch_data_addr = le32_to_cpu(misc->touch_data_addr);
+ 
+ 	return 0;
+@@ -613,15 +686,15 @@
+ 	cd->input_dev = input_dev;
+ 	input_set_drvdata(input_dev, cd);
+ 
+-	input_dev->name = "Goodix Berlin Capacitive TouchScreen";
++	input_dev->name = cd->n16u ? "goodix_ts" : "Goodix Berlin Capacitive TouchScreen";
+ 	input_dev->phys = "input/ts";
+ 
+ 	input_dev->id = *id;
+ 
+ 	input_set_abs_params(cd->input_dev, ABS_MT_POSITION_X,
+-			     0, SZ_64K - 1, 0, 0);
++			     0, cd->n16u ? cd->max_x : SZ_64K - 1, 0, 0);
+ 	input_set_abs_params(cd->input_dev, ABS_MT_POSITION_Y,
+-			     0, SZ_64K - 1, 0, 0);
++			     0, cd->n16u ? cd->max_y : SZ_64K - 1, 0, 0);
+ 	input_set_abs_params(cd->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
+ 
+ 	touchscreen_parse_properties(cd->input_dev, true, &cd->props);
+@@ -734,20 +807,27 @@
+ 	cd->regmap = regmap;
+ 	cd->irq = irq;
+ 
+-	cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+-	if (IS_ERR(cd->reset_gpio))
+-		return dev_err_probe(dev, PTR_ERR(cd->reset_gpio),
+-				     "Failed to request reset gpio\n");
+-
+-	cd->avdd = devm_regulator_get(dev, "avdd");
+-	if (IS_ERR(cd->avdd))
+-		return dev_err_probe(dev, PTR_ERR(cd->avdd),
+-				     "Failed to request avdd regulator\n");
+-
+-	cd->vddio = devm_regulator_get(dev, "vddio");
+-	if (IS_ERR(cd->vddio))
+-		return dev_err_probe(dev, PTR_ERR(cd->vddio),
+-				     "Failed to request vddio regulator\n");
++	cd->n16u = of_device_is_compatible(dev->of_node, "goodix,9916r-spi");
++	if (cd->n16u) {
++		error = goodix_n16u_resources(cd);
++		if (error)
++			return dev_err_probe(dev, error, "N16U supply, pins or IRQ unavailable\n");
++	} else {
++		cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++		if (IS_ERR(cd->reset_gpio))
++			return dev_err_probe(dev, PTR_ERR(cd->reset_gpio),
++					     "Failed to request reset gpio\n");
++
++		cd->avdd = devm_regulator_get(dev, "avdd");
++		if (IS_ERR(cd->avdd))
++			return dev_err_probe(dev, PTR_ERR(cd->avdd),
++					     "Failed to request avdd regulator\n");
++
++		cd->vddio = devm_regulator_get(dev, "vddio");
++		if (IS_ERR(cd->vddio))
++			return dev_err_probe(dev, PTR_ERR(cd->vddio),
++					     "Failed to request vddio regulator\n");
++	}
+ 
+ 	error = goodix_berlin_power_on(cd);
+ 	if (error) {
+--- a/drivers/input/touchscreen/goodix_berlin_spi.c
++++ b/drivers/input/touchscreen/goodix_berlin_spi.c
+@@ -154,12 +154,14 @@
+ 
+ static const struct spi_device_id goodix_berlin_spi_ids[] = {
+ 	{ "gt9916" },
++	{ "9916r-spi" },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(spi, goodix_berlin_spi_ids);
+ 
+ static const struct of_device_id goodix_berlin_spi_of_match[] = {
+ 	{ .compatible = "goodix,gt9916", },
++	{ .compatible = "goodix,9916r-spi" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, goodix_berlin_spi_of_match);
 --- a/drivers/pinctrl/mediatek/Kconfig
 +++ b/drivers/pinctrl/mediatek/Kconfig
 @@ -264,3 +264,8 @@
@@ -5720,12 +6049,14 @@
 +builtin_platform_driver(mt6886_ufs_pd);
 --- a/drivers/regulator/Makefile
 +++ b/drivers/regulator/Makefile
-@@ -203,3 +203,5 @@
+@@ -203,3 +203,7 @@
  obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
  
  ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
 +
 +obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6363-vemc.o
++
++obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6368-zircon.o
 --- /dev/null
 +++ b/drivers/regulator/mt6363-vemc.c
 @@ -0,0 +1,112 @@
@@ -5841,6 +6172,211 @@
 +};
 +module_spmi_driver(mt6363_driver);
 +MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/regulator/mt6368-zircon.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/* MT6368 VIBR is named iovdd on the N16U touch node. Register offsets and
++ * selector 4 from MiCode mt6368-regulator.h / ldo_volt_table1.
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/of_regulator.h>
++#include <linux/spmi.h>
++
++#define VIBR_CTRL 0x1c31
++#define VIBR_VSEL 0x1d99
++#define VIBR_1V8 4
++
++static int mt6368_touch_enable(struct regulator_dev *rdev)
++{
++	unsigned int val;
++	int ret = regmap_read(rdev->regmap, VIBR_CTRL, &val);
++
++	if (ret)
++		return ret;
++	if (!(val & BIT(0))) {
++		ret = regmap_update_bits(rdev->regmap, VIBR_VSEL, 0xf, VIBR_1V8);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_read(rdev->regmap, VIBR_VSEL, &val);
++	if (ret || (val & 0xf) != VIBR_1V8)
++		return ret ?: -ERANGE;
++	return regulator_enable_regmap(rdev);
++}
++
++static const struct regulator_ops vibr_ops = {
++	.enable = mt6368_touch_enable,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++};
++
++static const struct regulator_desc vibr = {
++	.name = "VIBR",
++	.owner = THIS_MODULE,
++	.type = REGULATOR_VOLTAGE,
++	.ops = &vibr_ops,
++	.enable_reg = VIBR_CTRL,
++	.enable_mask = BIT(0),
++	.n_voltages = 1,
++	.fixed_uV = 1800000,
++};
++
++static const struct regmap_config mt6368_regs = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = VIBR_VSEL,
++};
++
++static int mt6368_touch_probe(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct regulator_config cfg = { .dev = dev };
++	struct device_node *regs __free(device_node) =
++		of_get_child_by_name(dev->of_node, "regulators");
++	struct device_node *supply __free(device_node) =
++		regs ? of_get_child_by_name(regs, "vibr") : NULL;
++	struct device_node *touch __free(device_node) =
++		of_find_compatible_node(NULL, NULL, "goodix,9916r-spi");
++	struct device_node *io __free(device_node) =
++		touch ? of_parse_phandle(touch, "iovdd-supply", 0) : NULL;
++	unsigned int val;
++	int ret;
++
++	if (!supply || io != supply || sdev->usid != 5 ||
++	    !of_machine_is_compatible("mediatek,MT6886"))
++		return -ENODEV;
++	cfg.regmap = devm_regmap_init_spmi_ext(sdev, &mt6368_regs);
++	if (IS_ERR(cfg.regmap))
++		return PTR_ERR(cfg.regmap);
++	ret = regmap_read(cfg.regmap, VIBR_CTRL, &val);
++	if (ret)
++		return ret;
++	if (val & BIT(0)) {
++		ret = regmap_read(cfg.regmap, VIBR_VSEL, &val);
++		if (ret || (val & 0xf) != VIBR_1V8)
++			return dev_err_probe(dev, ret ?: -ERANGE, "unexpected VIBR voltage\n");
++	}
++	cfg.of_node = supply;
++	cfg.init_data = of_get_regulator_init_data(dev, supply, &vibr);
++	if (!cfg.init_data)
++		return -EINVAL;
++	return PTR_ERR_OR_ZERO(devm_regulator_register(dev, &vibr, &cfg));
++}
++
++static const struct of_device_id touch_match[] = {
++	{ .compatible = "mediatek,mt6368" },
++	{}
++};
++
++static struct spmi_driver touch_supply_driver = {
++	.probe = mt6368_touch_probe,
++	.driver = {
++		.name = "mt6368-n16u-vibr",
++		.of_match_table = touch_match,
++	},
++};
++module_spmi_driver(touch_supply_driver);
++MODULE_LICENSE("GPL");
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -127,6 +127,7 @@
+ 	bool dma_ext;
+ 	bool no_need_unprepare;
+ 	bool ipm_design;
++	bool sw_cs;
+ };
+ 
+ /**
+@@ -186,6 +187,16 @@
+ 	.ipm_design = true,
+ };
+ 
++/* The MT6886 SPI3 node uses the MT6985 IPM and software CS. */
++#define MT6985_CS_PIN_SEL BIT(18)
++static const struct mtk_spi_compatible mt6985_compat = {
++	.need_pad_sel = true,
++	.enhance_timing = true,
++	.dma_ext = true,
++	.ipm_design = true,
++	.sw_cs = true,
++};
++
+ static const struct mtk_spi_compatible mt6765_compat = {
+ 	.need_pad_sel = true,
+ 	.must_tx = true,
+@@ -227,6 +238,7 @@
+ };
+ 
+ static const struct of_device_id mtk_spi_of_match[] = {
++	{ .compatible = "mediatek,mt6985-spi", .data = &mt6985_compat },
+ 	{ .compatible = "mediatek,spi-ipm",
+ 		.data = (void *)&mtk_ipm_compat,
+ 	},
+@@ -278,6 +290,8 @@
+ 
+ 	reg_val = readl(mdata->base + SPI_CMD_REG);
+ 	reg_val &= ~SPI_CMD_RST;
++	if (mdata->dev_comp->sw_cs)
++		reg_val &= ~MT6985_CS_PIN_SEL;
+ 	writel(reg_val, mdata->base + SPI_CMD_REG);
+ }
+ 
+@@ -409,8 +423,13 @@
+ 			reg_val &= ~SPI_CMD_SAMPLE_SEL;
+ 	}
+ 
+-	/* set finish and pause interrupt always enable */
+-	reg_val |= SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE;
++	reg_val |= SPI_CMD_FINISH_IE;
++	if (mdata->dev_comp->sw_cs) {
++		reg_val |= MT6985_CS_PIN_SEL;
++		reg_val &= ~SPI_CMD_PAUSE_IE;
++	} else {
++		reg_val |= SPI_CMD_PAUSE_IE;
++	}
+ 
+ 	/* disable dma mode */
+ 	reg_val &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
+@@ -464,15 +483,17 @@
+ 	u32 reg_val;
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(spi->controller);
+ 
++	u32 select = mdata->dev_comp->sw_cs ? SPI_CMD_CS_POL : SPI_CMD_PAUSE_EN;
++
+ 	if (spi->mode & SPI_CS_HIGH)
+ 		enable = !enable;
+ 
+ 	reg_val = readl(mdata->base + SPI_CMD_REG);
+ 	if (!enable) {
+-		reg_val |= SPI_CMD_PAUSE_EN;
++		reg_val |= select;
+ 		writel(reg_val, mdata->base + SPI_CMD_REG);
+ 	} else {
+-		reg_val &= ~SPI_CMD_PAUSE_EN;
++		reg_val &= ~select;
+ 		writel(reg_val, mdata->base + SPI_CMD_REG);
+ 		mdata->state = MTK_SPI_IDLE;
+ 		mtk_spi_reset(mdata);
+@@ -1147,6 +1168,15 @@
+ 
+ 	mdata = spi_controller_get_devdata(host);
+ 	mdata->dev_comp = device_get_match_data(dev);
++	if (mdata->dev_comp == &mt6985_compat) {
++		struct device_node *child __free(device_node) =
++			of_get_compatible_child(dev->of_node, "goodix,9916r-spi");
++
++		/* Do not reparent other, unported controllers on zircon. */
++		if (!child || !of_device_is_available(child) ||
++		    !of_machine_is_compatible("mediatek,MT6886"))
++			return -ENODEV;
++	}
+ 
+ 	if (mdata->dev_comp->enhance_timing)
+ 		host->mode_bits |= SPI_CS_HIGH;
 --- a/drivers/spmi/Makefile
 +++ b/drivers/spmi/Makefile
 @@ -7,3 +7,5 @@
@@ -5851,9 +6387,9 @@
 +obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6886-pmif.o
 --- /dev/null
 +++ b/drivers/spmi/mt6886-pmif.c
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: GPL-2.0
-+/* MT6886 read-only PMIF subset. Offsets from MiCode spmi-mtk-pmif-core.c. */
++/* MT6886 PMIF for VEMC readback and the N16U touch supply. Offsets from MiCode spmi-mtk-pmif-core.c. */
 +#include <linux/bitfield.h>
 +#include <linux/iopoll.h>
 +#include <linux/of.h>
@@ -5861,6 +6397,7 @@
 +#include <linux/spmi.h>
 +
 +#define SWINF2_ACC     0x880
++#define SWINF2_WDATA   0x884
 +#define SWINF2_RDATA   0x894
 +#define SWINF2_VLD_CLR 0x8a4
 +#define SWINF2_STA     0x8a8
@@ -5872,7 +6409,11 @@
 +	struct mutex lock;
 +};
 +
-+/* Only long reads from MT6363. No PMIC writes or bus reset commands. */
++/* Only allow access to the two MT6368 VIBR registers used by Goodix. */
++static bool touch_supply(u8 sid, u16 addr)
++{
++	return sid == 5 && (addr == 0x1c31 || addr == 0x1d99);
++}
 +static int mt6886_pmif_read(struct spmi_controller *ctrl, u8 opcode, u8 sid,
 +			    u16 addr, u8 *buf, size_t len)
 +{
@@ -5881,7 +6422,8 @@
 +	u32 val;
 +	int ret;
 +
-+	if (opcode != SPMI_CMD_EXT_READL || sid != 4 || len != 1)
++	if (opcode != SPMI_CMD_EXT_READL || len != 1 ||
++	    (sid != 4 && !touch_supply(sid, addr)))
 +		return -EOPNOTSUPP;
 +
 +	mutex_lock(&pmif->lock);
@@ -5897,6 +6439,32 @@
 +		writel(1, base + SWINF2_VLD_CLR);
 +	}
 +out:
++	mutex_unlock(&pmif->lock);
++	return ret;
++}
++
++static int mt6886_pmif_write(struct spmi_controller *ctrl, u8 opcode, u8 sid,
++			     u16 addr, const u8 *buf, size_t len)
++{
++	struct mt6886_pmif *pmif = spmi_controller_get_drvdata(ctrl);
++	void __iomem *base = pmif->base;
++	u32 val;
++	int ret;
++
++	if (opcode != SPMI_CMD_EXT_WRITEL || len != 1 || !touch_supply(sid, addr))
++		return -EOPNOTSUPP;
++	/* Only the 1.8 V selector used by N16U is allowed. */
++	if (addr == 0x1d99 && (buf[0] & 0xf) != 4)
++		return -EINVAL;
++	mutex_lock(&pmif->lock);
++	ret = readl_poll_timeout(base + SWINF2_STA, val,
++				 !FIELD_GET(FSM_STATE, val), 10, 100000);
++	if (!ret) {
++		writel(*buf, base + SWINF2_WDATA);
++		writel((3U << 30) | BIT(29) | (sid << 24) | addr, base + SWINF2_ACC);
++		ret = readl_poll_timeout(base + SWINF2_STA, val,
++					 !FIELD_GET(FSM_STATE, val), 10, 100000);
++	}
 +	mutex_unlock(&pmif->lock);
 +	return ret;
 +}
@@ -5924,6 +6492,7 @@
 +		return PTR_ERR(pmif->base);
 +	mutex_init(&pmif->lock);
 +	ctrl->read_cmd = mt6886_pmif_read;
++	ctrl->write_cmd = mt6886_pmif_write;
 +	return devm_spmi_controller_add(dev, ctrl);
 +}
 +
@@ -5935,7 +6504,7 @@
 +static struct platform_driver mt6886_pmif_driver = {
 +	.probe = mt6886_pmif_probe,
 +	.driver = {
-+		.name = "mt6886-pmif-ro",
++		.name = "mt6886-pmif",
 +		.of_match_table = mt6886_pmif_match,
 +	},
 +};

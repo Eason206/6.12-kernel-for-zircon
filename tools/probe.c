@@ -2,6 +2,9 @@
 /* PID 1 for the RAM-backed QEMU platform test only. No block mounts. */
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -77,6 +80,29 @@ static void test_module(const char *name)
 	close(fd);
 }
 
+static void test_fb(void)
+{
+	struct fb_var_screeninfo v;
+	struct fb_fix_screeninfo f;
+	uint32_t test = 0xff37ae54, value = 0;
+	int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		perror("fb0");
+		return;
+	}
+	if (!ioctl(fd, FBIOGET_VSCREENINFO, &v) && !ioctl(fd, FBIOGET_FSCREENINFO, &f) &&
+	    v.xres == 1220 && v.yres == 2712 && v.bits_per_pixel == 32 &&
+	    f.line_length >= 1220 * 4) {
+		off_t end = 2711 * f.line_length + 1219 * 4;
+
+		if (pwrite(fd, &test, sizeof(test), end) == 4 &&
+		    pread(fd, &value, sizeof(value), end) == 4 && value == test)
+			printf("FB_TEST %ux%u bpp=%u last_pixel=ok\n", v.xres, v.yres, v.bits_per_pixel);
+	}
+	close(fd);
+}
+
 int main(void)
 {
 	struct utsname u;
@@ -103,6 +129,11 @@ int main(void)
 		show("/sys/kernel/debug/clk/mainpll/clk_rate", "MAINPLL_HZ");
 		show("/sys/kernel/debug/pm_genpd/ufs0_shutdown/current_state", "UFS_PD");
 	}
+	test_fb();
+	test_module("/test-zircon_touch_test.ko");
+	test_module("/test-mali_mgm.ko");
+	test_module("/test-mali_prot_alloc.ko");
+	test_module("/test-mali_kbase.ko");
 	test_module("/test-zsmalloc.ko");
 	test_module("/test-zram.ko");
 	show("/sys/block/zram0/disksize", "ZRAM_BYTES");

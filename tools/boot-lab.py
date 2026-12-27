@@ -47,9 +47,8 @@ def pack(template, lz4):
 def verify(images, out):
     require(images.resolve() != out.resolve(), 'use a separate lab directory')
     boot = pack(read(images, 'boot'), (out/'Image.lz4').read_bytes())
-    testboot = out/'boot-v4-UNSIGNED-LAB.bin'
-    testboot.write_bytes(boot)
-    buf = testboot.read_bytes()
+    # Keep the v4 test container in memory. It cannot start Android.
+    buf = bytes(boot)
     size, rdsize = header(buf)
     require(rdsize == 0 and not any(buf[4096+size:]), 'unexpected content in boot container')
     image = sp.check_output(['lz4', '-dc'], input=buf[4096:4096+size])

@@ -1,0 +1,1103 @@
+--- /dev/null
++++ b/Kbuild
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0
++CONFIG_MALI_MIDGARD := m
++CONFIG_MALI_CSF_SUPPORT := y
++CONFIG_MALI_REAL_HW := y
++CONFIG_MALI_PLATFORM_NAME := devicetree
++CONFIG_MALI_KUTF := n
++# Match the release string of the original MT6886 Makefile.
++MALI_RELEASE_NAME := '"r38p1-01eac0"'
++include $(src)/Kbuild.bak
++ccflags-y += -I$(src)/include -DCONFIG_MALI_CSF_SUPPORT=1 -DCONFIG_MALI_REAL_HW=1
++obj-m += mali_mgm.o mali_prot_alloc.o
++mali_mgm-y := memory_group_manager.o
++mali_prot_alloc-y := protected_memory_allocator.o
+--- a/csf/mali_kbase_csf_defs.h
++++ b/csf/mali_kbase_csf_defs.h
+@@ -1547,7 +1547,7 @@
+ 	struct kbase_csf_hwcnt hwcnt;
+ 	struct kbase_csf_mcu_fw fw;
+ 	struct kbase_csf_firmware_log fw_log;
+-	struct shrinker tiler_heap_reclaim;
++	struct shrinker *tiler_heap_reclaim;
+ 	struct rw_semaphore mmu_sync_sem;
+ #if IS_ENABLED(CONFIG_MALI_MTK_IRQ_DEBUG)
+ 	ktime_t glb_start_tm;
+--- a/csf/mali_kbase_csf_firmware.c
++++ b/csf/mali_kbase_csf_firmware.c
+@@ -52,8 +52,10 @@
+ #include <mmu/mali_kbase_mmu.h>
+ #include <asm/arch_timer.h>
+ #include <linux/delay.h>
++#if IS_ENABLED(CONFIG_MALI_MTK_GLB_PWROFF_TIMEOUT)
+ #include <ged_base.h>
+ #include <ged_type.h>
++#endif
+ 
+ #if IS_ENABLED(CONFIG_MALI_MTK_DEBUG)
+ #include "platform/mtk_platform_common.h"
+--- a/csf/mali_kbase_csf_firmware_log.c
++++ b/csf/mali_kbase_csf_firmware_log.c
+@@ -197,7 +197,6 @@
+ 	.owner = THIS_MODULE,
+ 	.open = kbasep_csf_firmware_log_debugfs_open,
+ 	.read = kbasep_csf_firmware_log_debugfs_read,
+-	.llseek = no_llseek,
+ };
+ 
+ DEFINE_DEBUGFS_ATTRIBUTE(kbase_csf_firmware_log_mode_fops, kbase_csf_firmware_log_mode_read,
+--- a/csf/mali_kbase_csf_kcpu.h
++++ b/csf/mali_kbase_csf_kcpu.h
+@@ -285,8 +285,8 @@
+ 	struct work_struct work;
+ #ifdef CONFIG_MALI_FENCE_DEBUG
+ 	struct workqueue_struct *timeout_wq;
++#endif /* CONFIG_MALI_FENCE_DEBUG */
+ 	struct work_struct timeout_work;
+-#endif /* CONFIG_MALI_FENCE_DEBUG */
+ 	u8 start_offset;
+ 	u8 id;
+ 	u16 num_pending_cmds;
+--- a/csf/mali_kbase_csf_tiler_heap.c
++++ b/csf/mali_kbase_csf_tiler_heap.c
+@@ -1332,7 +1332,7 @@
+ static unsigned long kbase_csf_tiler_heap_reclaim_count_objects(struct shrinker *s,
+ 								struct shrink_control *sc)
+ {
+-	struct kbase_device *kbdev = container_of(s, struct kbase_device, csf.tiler_heap_reclaim);
++	struct kbase_device *kbdev = s->private_data;
+ 	struct kbase_csf_tiler_heap_shrink_control shrink_ctrl = {
+ 		.sc = sc,
+ 		.count_cb = count_kctx_unused_heap_pages_cb,
+@@ -1349,7 +1349,7 @@
+ static unsigned long kbase_csf_tiler_heap_reclaim_scan_objects(struct shrinker *s,
+ 							       struct shrink_control *sc)
+ {
+-	struct kbase_device *kbdev = container_of(s, struct kbase_device, csf.tiler_heap_reclaim);
++	struct kbase_device *kbdev = s->private_data;
+ 	struct kbase_csf_tiler_heap_shrink_control shrink_ctrl = {
+ 		.sc = sc,
+ 		.count_cb = count_kctx_unused_heap_pages_cb,
+@@ -1365,17 +1365,24 @@
+ 
+ void kbase_csf_tiler_heap_register_shrinker(struct kbase_device *kbdev)
+ {
+-	struct shrinker *reclaim = &kbdev->csf.tiler_heap_reclaim;
++	struct shrinker *reclaim = shrinker_alloc(0, "mali-tiler:%p", kbdev);
++
++	if (!reclaim) {
++		dev_warn(kbdev->dev, "Tiler shrinker unavailable\n");
++		return;
++	}
++	kbdev->csf.tiler_heap_reclaim = reclaim;
++	reclaim->private_data = kbdev;
+ 
+ 	reclaim->count_objects = kbase_csf_tiler_heap_reclaim_count_objects;
+ 	reclaim->scan_objects = kbase_csf_tiler_heap_reclaim_scan_objects;
+ 	reclaim->seeks = HEAP_SHRINKER_SEEKS;
+ 	reclaim->batch = HEAP_SHRINKER_BATCH;
+ 
+-	register_shrinker(reclaim);
++	shrinker_register(reclaim);
+ }
+ 
+ void kbase_csf_tiler_heap_unregister_shrinker(struct kbase_device *kbdev)
+ {
+-	unregister_shrinker(&kbdev->csf.tiler_heap_reclaim);
+-}
++	shrinker_free(kbdev->csf.tiler_heap_reclaim);
++}
+--- a/device/backend/mali_kbase_device_csf.c
++++ b/device/backend/mali_kbase_device_csf.c
+@@ -293,9 +293,7 @@
+ }
+ 
+ static const struct kbase_device_init dev_init[] = {
+-	// *** MTK ***
+-	{mtk_common_device_init, mtk_common_device_term,
+-	  "MTK common initialization failed"},
++	/* Generic DT power callbacks, checked before kbase_device_init. */
+ #if IS_ENABLED(CONFIG_MALI_NO_MALI)
+ 	{ kbase_gpu_device_create, kbase_gpu_device_destroy, "Dummy model initialization failed" },
+ #else
+--- a/device/mali_kbase_device.c
++++ b/device/mali_kbase_device.c
+@@ -282,9 +282,7 @@
+ 
+ 	/* There is no limit for Mali, so set to max. */
+ 	if (kbdev->dev->dma_parms)
+-		err = dma_set_max_seg_size(kbdev->dev, UINT_MAX);
+-	if (err)
+-		goto dma_set_mask_failed;
++		dma_set_max_seg_size(kbdev->dev, UINT_MAX);
+ 
+ 	kbdev->nr_hw_address_spaces = kbdev->gpu_props.num_address_spaces;
+ 
+--- a/mali_kbase_core_linux.c
++++ b/mali_kbase_core_linux.c
+@@ -746,7 +746,7 @@
+ 	}
+ 
+ 	filp->private_data = kfile;
+-	filp->f_mode |= FMODE_UNSIGNED_OFFSET;
++
+ 
+ 	return 0;
+ 
+@@ -2463,6 +2463,7 @@
+ }
+ 
+ static const struct file_operations kbase_fops = {
++	.fop_flags = FOP_UNSIGNED_OFFSET,
+ 	.owner = THIS_MODULE,
+ 	.open = kbase_open,
+ 	.release = kbase_release,
+@@ -4772,7 +4773,7 @@
+ 	unsigned int i;
+ #if defined(CONFIG_REGULATOR)
+ 	static const char * const regulator_names[] = {
+-		"mali", "shadercores"
++		"mali", "shadercores", NULL
+ 	};
+ 	BUILD_BUG_ON(ARRAY_SIZE(regulator_names) < BASE_MAX_NR_CLOCKS_REGULATORS);
+ #endif /* CONFIG_REGULATOR */
+@@ -4856,11 +4857,11 @@
+ #if ((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && \
+ 	defined(CONFIG_REGULATOR))
+ 	if (kbdev->nr_regulators > 0) {
+-		kbdev->opp_table = dev_pm_opp_set_regulators(kbdev->dev,
+-			regulator_names, BASE_MAX_NR_CLOCKS_REGULATORS);
+-
+-		if (IS_ERR_OR_NULL(kbdev->opp_table)) {
+-			err = PTR_ERR(kbdev->opp_table);
++		kbdev->opp_token = dev_pm_opp_set_regulators(kbdev->dev,
++			regulator_names);
++
++		if (kbdev->opp_token < 0) {
++			err = kbdev->opp_token;
+ 			goto regulators_probe_defer;
+ 		}
+ 	}
+@@ -4901,8 +4902,8 @@
+ 	dev_pm_opp_of_remove_table(kbdev->dev);
+ #if ((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && \
+ 	defined(CONFIG_REGULATOR))
+-	if (!IS_ERR_OR_NULL(kbdev->opp_table))
+-		dev_pm_opp_put_regulators(kbdev->opp_table);
++	if (kbdev->opp_token > 0)
++		dev_pm_opp_put_regulators(kbdev->opp_token);
+ #endif /* (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE */
+ #endif /* CONFIG_PM_OPP */
+ 
+@@ -5693,18 +5694,17 @@
+ 	put_device(kbdev->dev);
+ }
+ 
+-static int kbase_platform_device_remove(struct platform_device *pdev)
++static void kbase_platform_device_remove(struct platform_device *pdev)
+ {
+ 	struct kbase_device *kbdev = to_kbase_device(&pdev->dev);
+ 
+ 	if (!kbdev)
+-		return -ENODEV;
++		return;
+ 
+ 	kbase_device_term(kbdev);
+ 	dev_set_drvdata(kbdev->dev, NULL);
+ 	kbase_device_free(kbdev);
+ 
+-	return 0;
+ }
+ 
+ void kbase_backend_devfreq_term(struct kbase_device *kbdev)
+@@ -5727,11 +5727,16 @@
+ 	return 0;
+ }
+ 
++#include "zircon_power.h"
++
+ static int kbase_platform_device_probe(struct platform_device *pdev)
+ {
+ 	struct kbase_device *kbdev;
+ 	int err = 0;
+ 
++	err = zircon_gpu_ready(&pdev->dev);
++	if (err)
++		return err;
+ 	mali_kbase_print_cs_experimental();
+ 
+ 	kbdev = kbase_device_alloc();
+--- a/mali_kbase_debug_mem_view.c
++++ b/mali_kbase_debug_mem_view.c
+@@ -234,7 +234,7 @@
+ 	struct debug_mem_data *mem_data;
+ 	int ret;
+ 
+-	if (get_file_rcu(kctx->filp) == 0)
++	if (!get_file_active(&kctx->filp))
+ 		return -ENOENT;
+ 
+ 	/* Check if file was opened in write mode. GPU memory contents
+--- a/mali_kbase_defs.h
++++ b/mali_kbase_defs.h
+@@ -484,7 +484,7 @@
+ 	u8                  group_id;
+ 	spinlock_t          pool_lock;
+ 	struct list_head    page_list;
+-	struct shrinker     reclaim;
++	struct shrinker *reclaim;
+ 
+ 	struct kbase_mem_pool *next_pool;
+ 
+@@ -698,7 +698,7 @@
+  * @regulators:            Pointer to the structs corresponding to the
+  *                         regulators referenced by the GPU device node.
+  * @nr_regulators:         Number of regulators set in the regulators array.
+- * @opp_table:             Pointer to the device OPP structure maintaining the
++ * @opp_token:             OPP regulator configuration token for the
+  *                         link to OPPs attached to a device. This is obtained
+  *                         after setting regulator names for the device.
+  * @devname:               string containing the name used for GPU device instance,
+@@ -1004,7 +1004,7 @@
+ 	struct regulator *regulators[BASE_MAX_NR_CLOCKS_REGULATORS];
+ 	unsigned int nr_regulators;
+ #if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+-	struct opp_table *opp_table;
++	int opp_token;
+ #endif /* (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE */
+ #endif /* CONFIG_REGULATOR */
+ 	char devname[DEVNAME_SIZE];
+@@ -1843,7 +1843,7 @@
+ 
+ 	struct kbase_mem_pool_group mem_pools;
+ 
+-	struct shrinker         reclaim;
++	struct shrinker *reclaim;
+ 	struct list_head        evict_list;
+ 	atomic_t evict_nents;
+ 
+--- a/mali_kbase_mem.c
++++ b/mali_kbase_mem.c
+@@ -4966,10 +4966,10 @@
+ 					     write ? FOLL_WRITE : 0, pages, NULL);
+ #elif KERNEL_VERSION(5, 9, 0) > LINUX_VERSION_CODE
+ 	pinned_pages = get_user_pages_remote(NULL, mm, address, alloc->imported.user_buf.nr_pages,
+-					     write ? FOLL_WRITE : 0, pages, NULL, NULL);
++					     write ? FOLL_WRITE : 0, pages, NULL);
+ #else
+ 	pinned_pages = pin_user_pages_remote(mm, address, alloc->imported.user_buf.nr_pages,
+-					     write ? FOLL_WRITE : 0, pages, NULL, NULL);
++					     write ? FOLL_WRITE : 0, pages, NULL);
+ #endif
+ 
+ 	if (pinned_pages <= 0)
+--- a/mali_kbase_mem_linux.c
++++ b/mali_kbase_mem_linux.c
+@@ -723,7 +723,7 @@
+ {
+ 	struct kbase_context *kctx;
+ 
+-	kctx = container_of(s, struct kbase_context, reclaim);
++	kctx = s->private_data;
+ 
+ #if IS_ENABLED(CONFIG_MALI_MTK_RECLAIM_POLICY)
+ 	if (kctx->kbdev->reclaim_policy == 1)
+@@ -737,7 +737,7 @@
+ 
+ #if !IS_ENABLED(CONFIG_MALI_MTK_DEBUG)
+ 	// avoid to report when shrinking for mtk_iova_dbg_alloc
+-	WARN((sc->gfp_mask & __GFP_ATOMIC),
++	WARN((!gfpflags_allow_blocking(sc->gfp_mask)),
+ 	     "Shrinkers cannot be called for GFP_ATOMIC allocations. Check kernel mm for problems. gfp_mask==%x\n",
+ 	     sc->gfp_mask);
+ 	WARN(in_atomic(),
+@@ -781,7 +781,7 @@
+ 	struct kbase_mem_phy_alloc *tmp;
+ 	unsigned long freed = 0;
+ 
+-	kctx = container_of(s, struct kbase_context, reclaim);
++	kctx = s->private_data;
+ #if IS_ENABLED(CONFIG_MALI_MTK_RECLAIM_POLICY)
+ 		if (kctx->kbdev->reclaim_policy == 1)
+ 			return SHRINK_STOP;
+@@ -852,20 +852,25 @@
+ 
+ 	atomic_set(&kctx->evict_nents, 0);
+ 
+-	kctx->reclaim.count_objects = kbase_mem_evictable_reclaim_count_objects;
+-	kctx->reclaim.scan_objects = kbase_mem_evictable_reclaim_scan_objects;
+-	kctx->reclaim.seeks = DEFAULT_SEEKS;
++	kctx->reclaim = shrinker_alloc(0, "mali-kctx:%p", kctx);
++	if (!kctx->reclaim)
++		return -ENOMEM;
++	kctx->reclaim->private_data = kctx;
++	kctx->reclaim->count_objects = kbase_mem_evictable_reclaim_count_objects;
++	kctx->reclaim->scan_objects = kbase_mem_evictable_reclaim_scan_objects;
++	kctx->reclaim->seeks = DEFAULT_SEEKS;
+ 	/* Kernel versions prior to 3.1 :
+ 	 * struct shrinker does not define batch
+ 	 */
+-	kctx->reclaim.batch = 0;
+-	register_shrinker(&kctx->reclaim);
++	kctx->reclaim->batch = 0;
++
++	shrinker_register(kctx->reclaim);
+ 	return 0;
+ }
+ 
+ void kbase_mem_evictable_deinit(struct kbase_context *kctx)
+ {
+-	unregister_shrinker(&kctx->reclaim);
++	shrinker_free(kctx->reclaim);
+ }
+ 
+ /**
+@@ -1796,7 +1801,7 @@
+ 
+ #if KERNEL_VERSION(5, 9, 0) > LINUX_VERSION_CODE
+ 	faulted_pages = get_user_pages(address, *va_pages,
+-			write ? FOLL_WRITE : 0, pages, NULL);
++			write ? FOLL_WRITE : 0, pages);
+ #else
+ 	/* pin_user_pages function cannot be called with pages param NULL.
+ 	 * get_user_pages function will be used instead because it is safe to be
+@@ -1804,10 +1809,10 @@
+ 	 */
+ 	if (pages != NULL) {
+ 		faulted_pages =
+-			pin_user_pages(address, *va_pages, write ? FOLL_WRITE : 0, pages, NULL);
++			pin_user_pages(address, *va_pages, write ? FOLL_WRITE : 0, pages);
+ 	} else {
+ 		faulted_pages =
+-			get_user_pages(address, *va_pages, write ? FOLL_WRITE : 0, pages, NULL);
++			get_user_pages(address, *va_pages, write ? FOLL_WRITE : 0, pages);
+ 	}
+ #endif
+ 
+@@ -2710,7 +2715,7 @@
+ 	 * See MIDBASE-1057
+ 	 */
+ 
+-	vma->vm_flags |= VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO;
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO);
+ 	vma->vm_ops = &kbase_vm_ops;
+ 	vma->vm_private_data = map;
+ 
+@@ -2739,11 +2744,11 @@
+ 	}
+ 
+ 	if (!kaddr) {
+-		vma->vm_flags |= VM_PFNMAP;
++		vm_flags_set(vma, VM_PFNMAP);
+ 	} else {
+ 		WARN_ON(aligned_offset);
+ 		/* MIXEDMAP so we can vfree the kaddr early and not track it after map time */
+-		vma->vm_flags |= VM_MIXEDMAP;
++		vm_flags_set(vma, VM_MIXEDMAP);
+ 		/* vmalloc remaping is easy... */
+ 		err = remap_vmalloc_range(vma, kaddr, 0);
+ 		WARN_ON(err);
+@@ -2956,9 +2961,9 @@
+ 	dev_vdbg(dev, "kbase_mmap\n");
+ 
+ 	if (!(vma->vm_flags & VM_READ))
+-		vma->vm_flags &= ~VM_MAYREAD;
++		vm_flags_clear(vma, VM_MAYREAD);
+ 	if (!(vma->vm_flags & VM_WRITE))
+-		vma->vm_flags &= ~VM_MAYWRITE;
++		vm_flags_clear(vma, VM_MAYWRITE);
+ 
+ 	if (nr_pages == 0) {
+ 		err = -EINVAL;
+@@ -3357,16 +3362,7 @@
+ 
+ static void kbasep_add_mm_counter(struct mm_struct *mm, int member, long value)
+ {
+-#if (KERNEL_VERSION(4, 19, 0) <= LINUX_VERSION_CODE)
+-	/* To avoid the build breakage due to an unexported kernel symbol
+-	 * 'mm_trace_rss_stat' from later kernels, i.e. from V4.19.0 onwards,
+-	 * we inline here the equivalent of 'add_mm_counter()' from linux
+-	 * kernel V5.4.0~8.
+-	 */
+-	atomic_long_add(value, &mm->rss_stat.count[member]);
+-#else
+ 	add_mm_counter(mm, member, value);
+-#endif
+ }
+ 
+ void kbasep_os_process_page_usage_update(struct kbase_context *kctx, int pages)
+@@ -3392,8 +3388,8 @@
+ 		return -EINVAL;
+ 
+ 	/* no real access */
+-	vma->vm_flags &= ~(VM_READ | VM_MAYREAD | VM_WRITE | VM_MAYWRITE | VM_EXEC | VM_MAYEXEC);
+-	vma->vm_flags |= VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP | VM_IO;
++	vm_flags_clear(vma, VM_READ | VM_MAYREAD | VM_WRITE | VM_MAYWRITE | VM_EXEC | VM_MAYEXEC);
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP | VM_IO);
+ 
+ 	return 0;
+ }
+@@ -3613,13 +3609,13 @@
+ 	if (err)
+ 		goto map_failed;
+ 
+-	vma->vm_flags |= VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO;
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO);
+ 	/* TODO use VM_MIXEDMAP, since it is more appropriate as both types of
+ 	 * memory with and without "struct page" backing are being inserted here.
+ 	 * Hw Doorbell pages comes from the device register area so kernel does
+ 	 * not use "struct page" for them.
+ 	 */
+-	vma->vm_flags |= VM_PFNMAP;
++	vm_flags_set(vma, VM_PFNMAP);
+ 
+ 	vma->vm_ops = &kbase_csf_user_io_pages_vm_ops;
+ 	vma->vm_private_data = queue;
+@@ -3805,12 +3801,12 @@
+ 	/* Map uncached */
+ 	vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
+ 
+-	vma->vm_flags |= VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO;
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP | VM_DONTEXPAND | VM_IO);
+ 
+ 	/* User register page comes from the device register area so
+ 	 * "struct page" isn't available for it.
+ 	 */
+-	vma->vm_flags |= VM_PFNMAP;
++	vm_flags_set(vma, VM_PFNMAP);
+ 
+ 	kctx->csf.user_reg_vma = vma;
+ 
+--- a/mali_kbase_mem_pool.c
++++ b/mali_kbase_mem_pool.c
+@@ -385,7 +385,7 @@
+ 	struct kbase_mem_pool *pool;
+ 	size_t pool_size;
+ 
+-	pool = container_of(s, struct kbase_mem_pool, reclaim);
++	pool = s->private_data;
+ 
+ 	kbase_mem_pool_lock(pool);
+ 	if (pool->dont_reclaim && !pool->dying) {
+@@ -404,7 +404,7 @@
+ 	struct kbase_mem_pool *pool;
+ 	unsigned long freed;
+ 
+-	pool = container_of(s, struct kbase_mem_pool, reclaim);
++	pool = s->private_data;
+ 
+ 	kbase_mem_pool_lock(pool);
+ 	if (pool->dont_reclaim && !pool->dying) {
+@@ -446,14 +446,18 @@
+ 	spin_lock_init(&pool->pool_lock);
+ 	INIT_LIST_HEAD(&pool->page_list);
+ 
+-	pool->reclaim.count_objects = kbase_mem_pool_reclaim_count_objects;
+-	pool->reclaim.scan_objects = kbase_mem_pool_reclaim_scan_objects;
+-	pool->reclaim.seeks = DEFAULT_SEEKS;
++	pool->reclaim = shrinker_alloc(0, "mali-pool:%p", pool);
++	if (!pool->reclaim)
++		return -ENOMEM;
++	pool->reclaim->private_data = pool;
++	pool->reclaim->count_objects = kbase_mem_pool_reclaim_count_objects;
++	pool->reclaim->scan_objects = kbase_mem_pool_reclaim_scan_objects;
++	pool->reclaim->seeks = DEFAULT_SEEKS;
+ 	/* Kernel versions prior to 3.1 :
+ 	 * struct shrinker does not define batch
+ 	 */
+-	pool->reclaim.batch = 0;
+-	register_shrinker(&pool->reclaim);
++	pool->reclaim->batch = 0;
++	shrinker_register(pool->reclaim);
+ 
+ 	pool_dbg(pool, "initialized\n");
+ 
+@@ -478,7 +482,7 @@
+ 
+ 	pool_dbg(pool, "terminate()\n");
+ 
+-	unregister_shrinker(&pool->reclaim);
++	shrinker_free(pool->reclaim);
+ 
+ 	kbase_mem_pool_lock(pool);
+ 	pool->max_size = 0;
+--- a/mali_kbase_vinstr.c
++++ b/mali_kbase_vinstr.c
+@@ -41,7 +41,6 @@
+ #include <linux/version_compat_defs.h>
+ #include <linux/workqueue.h>
+ 
+-#include <platform/mtk_mfg_counter.h>
+ #ifdef CONFIG_MTK_PERF_TRACKER
+ #include <perf_tracker.h>
+ #endif
+@@ -151,16 +150,6 @@
+ 	.release        = kbasep_vinstr_hwcnt_reader_release,
+ };
+ 
+-u64 *kernel_dump;
+-//check the mtk tool using now
+-int mtk_pm_tool = pm_non;
+-int ds5_used = 1;
+-static DEFINE_MUTEX(gpu_vinstr_mtk_lock);
+-
+-static struct kbase_vinstr_client *mtk_cli = NULL;
+-struct mtk_gpu_perf{
+-	uint64_t counter[VINSTR_PERF_COUNTER_LAST];
+-};
+ 
+ /**
+  * kbasep_vinstr_timestamp_ns() - Get the current time in nanoseconds.
+@@ -222,31 +211,20 @@
+ 	write_idx = atomic_read(&vcli->write_idx);
+ 	read_idx = atomic_read(&vcli->read_idx);
+ 
+-	if (ds5_used) {
+-		/* Check if there is a place to copy HWC block into. */
+-		if (write_idx - read_idx == vcli->dump_bufs.buf_cnt)
+-			return -EBUSY;
+-		write_idx %= vcli->dump_bufs.buf_cnt;
+-
+-		dump_buf = &vcli->dump_bufs.bufs[write_idx];
+-		meta = &vcli->dump_bufs_meta[write_idx];
+-		tmp_buf = &vcli->tmp_buf;
+-	} else {
+-		dump_buf = &vcli->dump_bufs.bufs[0];
+-		meta = &vcli->dump_bufs_meta[0];
+-		tmp_buf = &vcli->tmp_buf;
+-	}
+-	
++	/* Check if there is a place to copy HWC block into. */
++	if (write_idx - read_idx == vcli->dump_bufs.buf_cnt)
++		return -EBUSY;
++	write_idx %= vcli->dump_bufs.buf_cnt;
++
++	dump_buf = &vcli->dump_bufs.bufs[write_idx];
++	meta = &vcli->dump_bufs_meta[write_idx];
++	tmp_buf = &vcli->tmp_buf;
+ 	errcode = kbase_hwcnt_virtualizer_client_dump(
+ 		vcli->hvcli, &ts_start_ns, &ts_end_ns, tmp_buf);
+ 
+ 	if (errcode)
+ 		return errcode;
+ 
+-	if (mtk_pm_tool == pm_ltr && ds5_used == 0) {
+-		kernel_dump = tmp_buf->dump_buf;
+-		MTK_update_gpu_LTR();
+-	}
+ 
+ 	/* Patch the dump buf headers, to hide the counters that other hwcnt
+ 	 * clients are using.
+@@ -1019,10 +997,6 @@
+ 	case _IOC_NR(KBASE_HWCNT_READER_GET_API_VERSION):
+ 		rcode = kbasep_vinstr_hwcnt_reader_ioctl_get_api_version(
+ 				cli, arg, _IOC_SIZE(cmd));
+-		if (mtk_pm_tool != pm_non) {
+-			MTK_kbasep_vinstr_hwcnt_set_interval(0);
+-			ds5_used = 1;
+-		}
+ 		break;
+ 	case _IOC_NR(KBASE_HWCNT_READER_GET_HWVER):
+ 		rcode = kbasep_vinstr_hwcnt_reader_ioctl_get_hwver(
+@@ -1055,13 +1029,6 @@
+ 	case _IOC_NR(KBASE_HWCNT_READER_SET_INTERVAL):
+ 		rcode = kbasep_vinstr_hwcnt_reader_ioctl_set_interval(
+ 			cli, (u32)arg);
+-		if ((u32)arg == 0 && mtk_pm_tool != pm_non) {
+-			ds5_used = 0;
+-			if (mtk_pm_tool == pm_ltr)
+-				MTK_kbasep_vinstr_hwcnt_set_interval(8000000);
+-			else if (mtk_pm_tool == pm_swpm)
+-				MTK_kbasep_vinstr_hwcnt_set_interval(1000000);
+-		}
+ 		break;
+ 	case _IOC_NR(KBASE_HWCNT_READER_ENABLE_EVENT):
+ 		rcode = kbasep_vinstr_hwcnt_reader_ioctl_enable_event(
+@@ -1163,7 +1130,6 @@
+ 	struct file *filp)
+ {
+ 	struct kbase_vinstr_client *vcli = filp->private_data;
+-	if (ds5_used) {
+ 	mutex_lock(&vcli->vctx->lock);
+ 
+ 	vcli->vctx->client_count--;
+@@ -1172,140 +1138,5 @@
+ 	mutex_unlock(&vcli->vctx->lock);
+ 
+ 	kbasep_vinstr_client_destroy(vcli);
+-	}
+ 	return 0;
+ }
+-void MTK_update_mtk_pm(int flag)
+-{
+-	mtk_pm_tool = flag;
+-}
+-
+-int MTK_get_mtk_pm(void)
+-{
+-	return mtk_pm_tool;
+-}
+-
+-int MTK_kbase_vinstr_hwcnt_reader_setup(
+-	struct kbase_vinstr_context *vctx,
+-	struct kbase_ioctl_hwcnt_reader_setup *setup)
+-{
+-	int errcode;
+-	int fd;
+-	struct kbase_vinstr_client *vcli = NULL;
+-
+-	if (!vctx || !setup ||
+-	    (setup->buffer_count == 0) ||
+-	    (setup->buffer_count > MAX_BUFFER_COUNT))
+-		return -EINVAL;
+-
+-	errcode = kbasep_vinstr_client_create(vctx, setup, &vcli);
+-
+-	if (errcode)
+-		goto error;
+-
+-	fd = errcode;
+-
+-	/* Add the new client. No need to reschedule worker, as not periodic */
+-	mutex_lock(&vctx->lock);
+-	mutex_lock(&gpu_vinstr_mtk_lock);
+-
+-	vctx->client_count++;
+-	list_add(&vcli->node, &vctx->clients);
+-	mtk_cli = vcli;
+-	ds5_used = 0;
+-	mutex_unlock(&vctx->lock);
+-	mutex_unlock(&gpu_vinstr_mtk_lock);
+-	return fd;
+-error:
+-	kbasep_vinstr_client_destroy(vcli);
+-	return errcode;
+-}
+-
+-
+-void MTK_kbasep_vinstr_hwcnt_set_interval(unsigned int interval)
+-{
+-	mutex_lock(&gpu_vinstr_mtk_lock);
+-	if (mtk_cli != NULL) {
+-		kbasep_vinstr_hwcnt_reader_ioctl_set_interval(mtk_cli, interval);
+-	}
+-	mutex_unlock(&gpu_vinstr_mtk_lock);
+-}
+-
+-void MTK_kbasep_vinstr_hwcnt_release(void)
+-{
+-	mtk_pm_tool = pm_non;
+-	ds5_used = 1;
+-	mutex_lock(&gpu_vinstr_mtk_lock);
+-	if (mtk_cli != NULL) {
+-		mutex_lock(&mtk_cli->vctx->lock);
+-		mtk_cli->vctx->suspend_count = 0;
+-		mtk_cli->vctx->client_count--;
+-		list_del(&mtk_cli->node);
+-		mutex_unlock(&mtk_cli->vctx->lock);
+-
+-		kbasep_vinstr_client_destroy(mtk_cli);
+-		mtk_cli = NULL;
+-	}
+-	mutex_unlock(&gpu_vinstr_mtk_lock);
+-}
+-
+-static inline void format_gpu_data(char *buf, u64 size, u64 *gpu_data, u32 lens)
+-{
+-	char *ptr = buf;
+-	char *buffer_end = buf + size;
+-	int i;
+-
+-	ptr += snprintf(ptr, buffer_end - ptr, "ARRAY[");
+-	for (i = 0; i < lens; i++) {
+-		ptr += snprintf(ptr, buffer_end - ptr, "%02x, %02x, %02x, %02x, %02x, %02x, %02x, %02x, ",
+-				(*(gpu_data+i)) & 0xff, (*(gpu_data+i) >> 8) & 0xff,
+-				(*(gpu_data+i) >> 16) & 0xff, (*(gpu_data+i) >> 24) & 0xff,
+-				(*(gpu_data+i) >> 32) & 0xff, (*(gpu_data+i) >> 40) & 0xff,
+-				(*(gpu_data+i) >> 48) & 0xff, (*(gpu_data+i) >> 56) & 0xff);
+-	}
+-	ptr -= 2;
+-	ptr += snprintf(ptr, buffer_end - ptr, "]");
+-}
+-
+-void MTK_update_gpu_LTR(void)
+-{
+-	unsigned int pm_gpu_loading = 0;
+-	struct mtk_gpu_perf gpu_perf_counter;
+-	unsigned int stall_counter[4] = {0};
+-	int i = 0;
+-
+-	char gpu_data_print[PRINT_BUFFER_SIZE] = {0};
+-	u32 gpu_data_ctl = 0;
+-
+-	mtk_get_gpu_loading(&pm_gpu_loading);
+-	gpu_perf_counter.counter[VINSTR_GPU_FREQ] = gpufreq_get_cur_freq(TARGET_DEFAULT);
+-	gpu_perf_counter.counter[VINSTR_GPU_VOLT] = gpufreq_get_cur_volt(TARGET_DEFAULT);
+-	gpu_perf_counter.counter[VINSTR_GPU_LOADING] = pm_gpu_loading;
+-
+-	for (i = VINSTR_GPU_ACTIVE; i <= VINSTR_LS_MEM_ATOMIC; i++) {
+-	int pmu_index = gpu_pmu_index[i];
+-	int j = 0;
+-	int stall_index =0;
+-
+-	if (i >= VINSTR_STALL0 && i <= VINSTR_STALL3) {
+-		gpu_perf_counter.counter[i] = stall_counter[stall_index];
+-		stall_index ++;
+-		continue;
+-	} else if  (i >= VINSTR_L2_EXT_WRITE_BEATS &&i <= VINSTR_L2_ANY_LOOKUP) {
+-		for (j = 0; j < L2_CNT; j++) {
+-			gpu_perf_counter.counter[i] += kernel_dump[pmu_index];
+-			pmu_index += MALI_COUNTERS_PER_BLOCK;
+-		}			
+-	} else {
+-		gpu_perf_counter.counter[i] += kernel_dump[pmu_index];
+-	}
+-}
+-
+-#if IS_ENABLED(CONFIG_MTK_PERF_TRACKER) && IS_ENABLED(CONFIG_MTK_GPU_SWPM_SUPPORT)
+-	//format_gpu_data(sbin_data_print, sizeof(sbin_data_print), gpu_perf_counter.counter, VINSTR_PERF_COUNTER_LAST);
+-	//trace_perf_index_sbin(sbin_data_print, VINSTR_PERF_COUNTER_LAST, sbin_data_ctl);
+-	trace_perf_index_gpu(gpu_perf_counter.counter, VINSTR_PERF_COUNTER_LAST);
+-#endif
+-
+-
+-}
+--- a/memory_group_manager.c
++++ b/memory_group_manager.c
+@@ -533,7 +533,7 @@
+ 	return 0;
+ }
+ 
+-static int memory_group_manager_remove(struct platform_device *pdev)
++static void memory_group_manager_remove(struct platform_device *pdev)
+ {
+ 	struct memory_group_manager_device *mgm_dev =
+ 		platform_get_drvdata(pdev);
+@@ -546,7 +546,6 @@
+ 
+ 	dev_info(&pdev->dev, "Memory group manager removed successfully\n");
+ 
+-	return 0;
+ }
+ 
+ static const struct of_device_id memory_group_manager_dt_ids[] = {
+--- a/protected_memory_allocator.c
++++ b/protected_memory_allocator.c
+@@ -613,6 +613,7 @@
+ 
+ /* Below macro is hard coded*/
+ #define GPR(X, Y) (X + (Y << 2))
++#include "zircon_power.h"
+ static int mtk_protected_memory_allocator_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res = NULL;
+@@ -624,12 +625,16 @@
+ 	phys_addr_t rmem_base;
+ 	size_t rmem_size;
+ 	size_t alloc_bitmap_pages_arr_size;
+-	uint32_t gpr_offset, gpr_id, gmpu_table_size, psize;
++	uint32_t gpr_offset = 0, gpr_id = 0, gmpu_table_size = U32_MAX, psize = 0;
+ 	uint64_t GPR_target_64;
+ #if MTK_PMA_DEBUG
+ 	size_t i;
+ #endif /* MTK_PMA_DEBUG */
+ 
++	int ready = zircon_gpu_ready(&pdev->dev);
++
++	if (ready)
++		return ready;
+ 	np = pdev->dev.of_node;
+ 
+ 	if (!np) {
+@@ -665,21 +670,32 @@
+ 		return -ENODEV;
+ 	}
+ 
++	if (gpr_id != 6 || gpr_offset != 0x2fd1c || gmpu_table_size ||
++	    psize != SZ_8M || resource_size(res) < gpr_offset + 4 * (gpr_id + 1))
++		return -EINVAL;
+ 	gpueb_base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++	if (!gpueb_base)
++		return -ENOMEM;
+ 	GPR_target = GPR(gpueb_base + gpr_offset, gpr_id);
+ 
+ 	/* Note GPR is 32 bits */
+-	GPR_target_64 = *(uint32_t*)GPR_target;
++	GPR_target_64 = readl(GPR_target);
++	if (!GPR_target_64 || GPR_target_64 == U32_MAX)
++		return -EIO;
+ 	rmem_base = (GPR_target_64 << PAGE_SHIFT) + gmpu_table_size;
+ 	rmem_size = psize; // at least 256KB
+ 	rmem_size = rmem_size >> PAGE_SHIFT;
+ 
+ 	dev_info(&pdev->dev,
+-		"addr(%llx), size: %u pages\n", rmem_base, rmem_size);
++		"addr(%llx), size: %zu pages\n", rmem_base, rmem_size);
+ 
+ 	devm_iounmap(&pdev->dev, gpueb_base);
+ 
+-	of_node_put(np);
++	/* The GPU firmware must own the physical carveout. Never return
++	 * ordinary Linux pages through the protected allocator. */
++	for (size_t page = 0; page < rmem_size; page++)
++		if (pfn_is_map_memory((rmem_base >> PAGE_SHIFT) + page))
++			return -EINVAL;
+ 	epma_dev = devm_kzalloc(&pdev->dev, sizeof(*epma_dev), GFP_KERNEL);
+ 	if (!epma_dev)
+ 		return -ENOMEM;
+@@ -735,7 +751,7 @@
+ 	return 0;
+ }
+ 
+-static int protected_memory_allocator_remove(struct platform_device *pdev)
++static void protected_memory_allocator_remove(struct platform_device *pdev)
+ {
+ 	struct protected_memory_allocator_device *pma_dev =
+ 		platform_get_drvdata(pdev);
+@@ -743,7 +759,7 @@
+ 	struct device *dev;
+ 
+ 	if (!pma_dev)
+-		return -EINVAL;
++		return;
+ 
+ 	epma_dev = container_of(pma_dev, struct simple_pma_device, pma_dev);
+ 	dev = epma_dev->dev;
+@@ -760,7 +776,6 @@
+ 	dev_info(&pdev->dev,
+ 		"Protected memory allocator removed successfully\n");
+ 
+-	return 0;
+ }
+ 
+ static const struct of_device_id protected_memory_allocator_dt_ids[] = {
+--- a/thirdparty/mali_kbase_mmap.c
++++ b/thirdparty/mali_kbase_mmap.c
+@@ -94,141 +94,33 @@
+ 	return true;
+ }
+ 
+-/**
+- * kbase_unmapped_area_topdown() - allocates new areas top-down from
+- *                                 below the stack limit.
+- * @info:              Information about the memory area to allocate.
+- * @is_shader_code:    Boolean which denotes whether the allocated area is
+- *                      intended for the use by shader core in which case a
+- *                      special alignment requirements apply.
+- * @is_same_4gb_page: Boolean which indicates whether the allocated area needs
+- *                    to reside completely within a 4GB chunk.
+- *
+- * The unmapped_area_topdown() function in the Linux kernel is not exported
+- * using EXPORT_SYMBOL_GPL macro. To allow us to call this function from a
+- * module and also make use of the fact that some of the requirements for
+- * the unmapped area are known in advance, we implemented an extended version
+- * of this function and prefixed it with 'kbase_'.
+- *
+- * The difference in the call parameter list comes from the fact that
+- * kbase_unmapped_area_topdown() is called with additional parameters which
+- * are provided to indicate whether the allocation is for a shader core memory,
+- * which has additional alignment requirements, and whether the allocation can
+- * straddle a 4GB boundary.
+- *
+- * The modification of the original Linux function lies in how the computation
+- * of the highest gap address at the desired alignment is performed once the
+- * gap with desirable properties is found. For this purpose a special function
+- * is introduced (@ref align_and_check()) which beside computing the gap end
+- * at the desired alignment also performs additional alignment checks for the
+- * case when the memory is executable shader core memory, for which it is
+- * ensured that the gap does not end on a 4GB boundary, and for the case when
+- * memory needs to be confined within a 4GB chunk.
+- *
+- * Return: address of the found gap end (high limit) if area is found;
+- *         -ENOMEM if search is unsuccessful
+- */
+-
+-static unsigned long kbase_unmapped_area_topdown(struct vm_unmapped_area_info
+-		*info, bool is_shader_code, bool is_same_4gb_page)
++/* Use the kernel maple-tree gap search, retaining the GPU's 4 GiB rules.
++ * If alignment moves the candidate, search again with the reduced ceiling
++ * so the kernel also validates the shifted range against guard gaps.
++ */
++static unsigned long kbase_unmapped_area_topdown(struct vm_unmapped_area_info *info,
++		bool is_shader_code, bool is_same_4gb_page)
+ {
+-	struct mm_struct *mm = current->mm;
+-	struct vm_area_struct *vma;
+-	unsigned long length, low_limit, high_limit, gap_start, gap_end;
+-
+-	/* Adjust search length to account for worst case alignment overhead */
+-	length = info->length + info->align_mask;
+-	if (length < info->length)
+-		return -ENOMEM;
+-
+-	/*
+-	 * Adjust search limits by the desired length.
+-	 * See implementation comment at top of unmapped_area().
+-	 */
+-	gap_end = info->high_limit;
+-	if (gap_end < length)
+-		return -ENOMEM;
+-	high_limit = gap_end - length;
+-
+-	if (info->low_limit > high_limit)
+-		return -ENOMEM;
+-	low_limit = info->low_limit + length;
+-
+-	/* Check highest gap, which does not precede any rbtree node */
+-	gap_start = mm->highest_vm_end;
+-	if (gap_start <= high_limit) {
+-		if (align_and_check(&gap_end, gap_start, info,
+-				is_shader_code, is_same_4gb_page))
+-			return gap_end;
+-	}
+-
+-	/* Check if rbtree root looks promising */
+-	if (RB_EMPTY_ROOT(&mm->mm_rb))
+-		return -ENOMEM;
+-	vma = rb_entry(mm->mm_rb.rb_node, struct vm_area_struct, vm_rb);
+-	if (vma->rb_subtree_gap < length)
+-		return -ENOMEM;
+-
+-	while (true) {
+-		/* Visit right subtree if it looks promising */
+-		gap_start = vma->vm_prev ? vma->vm_prev->vm_end : 0;
+-		if (gap_start <= high_limit && vma->vm_rb.rb_right) {
+-			struct vm_area_struct *right =
+-				rb_entry(vma->vm_rb.rb_right,
+-					 struct vm_area_struct, vm_rb);
+-			if (right->rb_subtree_gap >= length) {
+-				vma = right;
+-				continue;
+-			}
+-		}
+-
+-check_current:
+-		/* Check if current node has a suitable gap */
+-		gap_end = vma->vm_start;
+-		if (gap_end < low_limit)
++	struct vm_unmapped_area_info search = *info;
++
++	search.flags = VM_UNMAPPED_AREA_TOPDOWN;
++	while (search.high_limit > search.low_limit &&
++	       search.high_limit - search.low_limit >= search.length) {
++		unsigned long addr = vm_unmapped_area(&search);
++		unsigned long candidate;
++
++		if (IS_ERR_VALUE(addr))
++			return addr;
++		candidate = addr + search.length;
++		if (!align_and_check(&candidate, search.low_limit, &search,
++				     is_shader_code, is_same_4gb_page) || candidate > addr)
+ 			return -ENOMEM;
+-		if (gap_start <= high_limit && gap_end - gap_start >= length) {
+-			/* We found a suitable gap. Clip it with the original
+-			 * high_limit.
+-			 */
+-			if (gap_end > info->high_limit)
+-				gap_end = info->high_limit;
+-
+-			if (align_and_check(&gap_end, gap_start, info,
+-					is_shader_code, is_same_4gb_page))
+-				return gap_end;
+-		}
+-
+-		/* Visit left subtree if it looks promising */
+-		if (vma->vm_rb.rb_left) {
+-			struct vm_area_struct *left =
+-				rb_entry(vma->vm_rb.rb_left,
+-					 struct vm_area_struct, vm_rb);
+-			if (left->rb_subtree_gap >= length) {
+-				vma = left;
+-				continue;
+-			}
+-		}
+-
+-		/* Go back up the rbtree to find next candidate node */
+-		while (true) {
+-			struct rb_node *prev = &vma->vm_rb;
+-
+-			if (!rb_parent(prev))
+-				return -ENOMEM;
+-			vma = rb_entry(rb_parent(prev),
+-				       struct vm_area_struct, vm_rb);
+-			if (prev == vma->vm_rb.rb_right) {
+-				gap_start = vma->vm_prev ?
+-					vma->vm_prev->vm_end : 0;
+-				goto check_current;
+-			}
+-		}
+-	}
+-
++		if (candidate == addr)
++			return addr;
++		search.high_limit = candidate + search.length;
++	}
+ 	return -ENOMEM;
+ }
+-
+ 
+ /* This function is based on Linux kernel's arch_get_unmapped_area, but
+  * simplified slightly. Modifications come from the fact that some values
+@@ -239,7 +131,7 @@
+ 		const unsigned long pgoff, const unsigned long flags)
+ {
+ 	struct mm_struct *mm = current->mm;
+-	struct vm_unmapped_area_info info;
++	struct vm_unmapped_area_info info = { 0 };
+ 	unsigned long align_offset = 0;
+ 	unsigned long align_mask = 0;
+ 	unsigned long high_limit = mm->mmap_base;
+--- /dev/null
++++ b/zircon_power.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* MT6886 firmware handoff only. MFG masks and offsets from MiCode
++ * drivers/soc/mediatek/mtk-scpsys-mt6886.c. No power or voltage writes.
++ */
++#ifndef ZIRCON_MFG_POWER_H
++#define ZIRCON_MFG_POWER_H
++#include <linux/mfd/syscon.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++
++static int zircon_gpu_ready(struct device *dev)
++{
++	static const unsigned int ctl[] = { 0x70, 0xa0, 0xbc, 0xc0, 0xc4, 0xc8 };
++	const u32 on = BIT(31) | BIT(30) | BIT(3) | BIT(2) | BIT(0);
++	const u32 off = BIT(12) | BIT(8) | BIT(4) | BIT(1);
++	struct device_node *np __free(device_node) =
++		of_find_compatible_node(NULL, NULL, "mediatek,mt6886-gpusys");
++	struct regmap *rpc, *infra;
++	unsigned int val, i;
++	int ret;
++
++	if (!np || !of_machine_is_compatible("mediatek,MT6886"))
++		return -ENODEV;
++	rpc = syscon_node_to_regmap(np);
++	if (IS_ERR(rpc))
++		return PTR_ERR(rpc);
++	infra = syscon_regmap_lookup_by_phandle(np, "infracfg");
++	if (IS_ERR(infra))
++		return PTR_ERR(infra);
++	for (i = 0; i < ARRAY_SIZE(ctl); i++) {
++		ret = regmap_read(rpc, ctl[i], &val);
++		if (ret)
++			return ret;
++		if ((val & (on | off)) != on)
++			return dev_err_probe(dev, -EHOSTDOWN,
++					     "MFG power not ready at %#x\n", ctl[i]);
++	}
++	ret = regmap_read(infra, 0xcac, &val);
++	if (ret || (val & GENMASK(1, 0)))
++		return ret ?: -EHOSTDOWN;
++	ret = regmap_read(infra, 0xc6c, &val);
++	if (ret || (val & GENMASK(19, 18)))
++		return ret ?: -EHOSTDOWN;
++	ret = regmap_read(rpc, 0x48, &val);
++	if (ret || (val & (BIT(16) | BIT(18))))
++		return ret ?: -EHOSTDOWN;
++	return 0;
++}
++#endif
