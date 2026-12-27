@@ -23,11 +23,12 @@ curl -fL --retry 3 "https://codeload.github.com/aosp-mirror/kernel_common/tar.gz
 tar xzf work/ack.tar.gz --strip-components=1 -C work/linux
 JOBS=7 bash tools/build.sh work/linux work/build
 JOBS=7 bash tools/build-gpu.sh work/linux work/build
+bash tools/build-tee.sh work/linux work/build
 bash tools/build-test.sh work/linux work/build
 python3 tools/qemu-test.py work/build/Image work/build/probe - work/build/test
 ```
 
-内核输出为 `work/build/Image` 和 `work/build/Image.lz4`，生成的模块在 `work/build/stage/lib/modules`。内核变动后请重跑三条构建命令。每次更换配置或分支请使用空的源码及输出目录。
+内核输出为 `work/build/Image` 和 `work/build/Image.lz4`，生成的模块在 `work/build/stage/lib/modules`。内核变动后请重跑四条构建命令。每次更换配置或分支请使用空的源码及输出目录。
 
 GPU 脚本下载 [NothingOSS 的 MT6886 模块源码](https://github.com/NothingOSS/android_kernel_modules_nothing_mt6886/tree/96b14197159f477fcabb7978c558b689586f9838/gpu/gpu_mali/mali_valhall/mali-r38p1)，校验 SHA-256 后仅使用 r38p1 子树。可以把这份 tar.gz 的路径作为第三个参数。使用通用 DT 后端和 MT6886 电源状态检查，没有移植完整 GPUEB、GED、DVFS 和受保护内存服务。内核内的 Panthor 模块不作为原机 Android 图形栈的替代品。
 
@@ -77,3 +78,9 @@ python3 tools/verify.py "$OUT"
 - `N16U_TEST` 用测试模块编译同一份 Goodix 解析代码，在虚拟输入设备上验证 19520×43392 坐标、双指、松手与校验。未验证实物 SPI、中断和电源时序。PMIF 增加了仅面向 MT6368 VIBR 的读写，不能据此推断触控供电已在手机验证。
 - `LOADED /test-mali_kbase.ko` 表明内核加载了模块。模拟的 GPU 供电未就绪，预期日志包含 `MFG power not ready`。没有 GPU 硬件、固件或渲染测试。即使 UK 版本相同也不代表原机用户态驱动已经兼容。
 - `ramdisks.log` 需要本地原始镜像，测试包不会分发这些镜像。虚拟机的测试进程不启动 Android init 或 Skyward。
+
+### MT6886 实验增量
+
+本次启用 tee、optee 和单独的 zircon_tee 模块。小米公开驱动使用 SMC 且不依赖标准 OP-TEE 节点。适配模块仅在 MT6886、PSCI SMC 且没有现存 OP-TEE 节点时尝试注册，保留上游固件身份与能力检查。它不能提供 MiTEE 固件，不能证明 KeyMint 可用。QEMU 不具备该硬件，不能把 zircon_tee 放进虚拟机必选模块清单。测试会单独检查其拒绝行为。
+
+Kbase 对每个 MFG 域等待最多 20 毫秒，电源或总线未准备好时延后探测，未新增未验证的电源寄存器写入。尚缺完整 GPUEB 上电流程。仅供离线开发，禁止刷机。

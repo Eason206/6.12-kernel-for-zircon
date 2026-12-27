@@ -1121,7 +1121,7 @@
  	unsigned long high_limit = mm->mmap_base;
 --- /dev/null
 +++ b/zircon_power.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/* MT6886 firmware handoff only. MFG masks and offsets from MiCode
 + * drivers/soc/mediatek/mtk-scpsys-mt6886.c. No power or voltage writes.
@@ -1152,22 +1152,25 @@
 +	if (IS_ERR(infra))
 +		return PTR_ERR(infra);
 +	for (i = 0; i < ARRAY_SIZE(ctl); i++) {
-+		ret = regmap_read(rpc, ctl[i], &val);
++		/* Wait for firmware-owned domains without writing SPM registers. */
++		ret = regmap_read_poll_timeout(rpc, ctl[i], val,
++					       (val & (on | off)) == on, 100, 20000);
++		if (ret == -ETIMEDOUT) {
++			dev_info_once(dev, "MFG power not ready at %#x\n", ctl[i]);
++			return -EPROBE_DEFER;
++		}
 +		if (ret)
 +			return ret;
-+		if ((val & (on | off)) != on)
-+			return dev_err_probe(dev, -EHOSTDOWN,
-+					     "MFG power not ready at %#x\n", ctl[i]);
 +	}
 +	ret = regmap_read(infra, 0xcac, &val);
 +	if (ret || (val & GENMASK(1, 0)))
-+		return ret ?: -EHOSTDOWN;
++		return ret ?: -EPROBE_DEFER;
 +	ret = regmap_read(infra, 0xc6c, &val);
 +	if (ret || (val & GENMASK(19, 18)))
-+		return ret ?: -EHOSTDOWN;
++		return ret ?: -EPROBE_DEFER;
 +	ret = regmap_read(rpc, 0x48, &val);
 +	if (ret || (val & (BIT(16) | BIT(18))))
-+		return ret ?: -EHOSTDOWN;
++		return ret ?: -EPROBE_DEFER;
 +	return 0;
 +}
 +#endif

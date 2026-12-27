@@ -131,6 +131,9 @@ int main(void)
 	}
 	test_fb();
 	test_module("/test-zircon_touch_test.ko");
+	test_module("/test-tee.ko");
+	test_module("/test-optee.ko");
+	test_module("/test-zircon_tee.ko");
 	test_module("/test-mali_mgm.ko");
 	test_module("/test-mali_prot_alloc.ko");
 	test_module("/test-mali_kbase.ko");

@@ -23,7 +23,7 @@ def ramdisk(init, modules):
     add('dev/fb0', 0o020600, major=29, minor=0)
     add('test-zircon_touch_test.ko', 0o100600, (modules.parent/'zircon_touch_test.ko').read_bytes())
     add('zircon-test', 0o100755, init)
-    for mod in ('zsmalloc', 'zram', 'mali_mgm', 'mali_prot_alloc', 'mali_kbase'):
+    for mod in ('tee', 'optee', 'zircon_tee', 'zsmalloc', 'zram', 'mali_mgm', 'mali_prot_alloc', 'mali_kbase'):
         path, = modules.rglob(mod+'.ko')
         add('test-'+mod+'.ko', 0o600 | 0o100000, path.read_bytes())
     add('TRAILER!!!', 0)
@@ -138,7 +138,8 @@ def run(kernel, probe, board, out):
                   'N16U_TEST ranges=19520x43392 contacts=2 release=ok crc=ok',
                   'FB_TEST 1220x2712 bpp=32 last_pixel=ok',
                   'LOADED /test-mali_mgm.ko', 'LOADED /test-mali_prot_alloc.ko',
-                  'LOADED /test-mali_kbase.ko', 'MFG power not ready at 0x70']
+                  'LOADED /test-tee.ko', 'LOADED /test-optee.ko',
+                  'zircon-tee: no validated secure endpoint', 'LOADED /test-mali_kbase.ko', 'MFG power not ready at 0x70']
         if mode == 'on':
             checks += ['BOUND mt6886-ufs-handoff', 'UFS_PD on']
         else:

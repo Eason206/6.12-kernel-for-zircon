@@ -29,7 +29,7 @@ require(len(rows) == 439 and all('module_layout' in r['crc_diff_names'].split(',
 versions = runpy.run_path(str(Path(__file__).with_name('module-audit.py')))['versions']
 exports = {line.split()[1]: int(line.split()[0], 16) for line in (out/'Module.symvers').read_text().splitlines()}
 mods = sorted((out/'stage').rglob('*.ko'))
-require(len(mods) == 110, 'installed module count')
+require(len(mods) == 115, 'installed module count')
 kbase, = (out/'stage').rglob('mali_kbase.ko')
 require(b'version=r38p1-01eac0 (UK version 1.18)\0' in kbase.read_bytes(), 'Kbase UK version')
 mods.append(out/'zircon_touch_test.ko')
