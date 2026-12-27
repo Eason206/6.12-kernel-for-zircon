@@ -137,7 +137,77 @@
  
 --- a/mali_kbase_core_linux.c
 +++ b/mali_kbase_core_linux.c
-@@ -746,7 +746,7 @@
+@@ -21,6 +21,7 @@
+ 
+ #include <mali_kbase.h>
+ #include <mali_kbase_config_defaults.h>
++#include <linux/irq.h>
+ #include <gpu/mali_kbase_gpu_regmap.h>
+ #include <mali_kbase_gator.h>
+ #include <mali_kbase_mem_linux.h>
+@@ -501,43 +502,29 @@
+ 
+ int assign_irqs(struct kbase_device *kbdev)
+ {
++	static const char *const names[] = {
++		[JOB_IRQ_TAG] = "JOB",
++		[MMU_IRQ_TAG] = "MMU",
++		[GPU_IRQ_TAG] = "GPU",
++	};
+ 	struct platform_device *pdev;
+-	int i;
++	unsigned int i;
+ 
+ 	if (!kbdev)
+ 		return -ENODEV;
+-
+ 	pdev = to_platform_device(kbdev->dev);
+-	/* 3 IRQ resources */
+-	for (i = 0; i < 3; i++) {
+-		struct resource *irq_res;
+-		int irqtag;
+-
+-		irq_res = platform_get_resource(pdev, IORESOURCE_IRQ, i);
+-		if (!irq_res) {
+-			dev_err(kbdev->dev, "No IRQ resource at index %d\n", i);
+-			return -ENOENT;
+-		}
+-
+-#if IS_ENABLED(CONFIG_OF)
+-		if (!strncasecmp(irq_res->name, "JOB", 4)) {
+-			irqtag = JOB_IRQ_TAG;
+-		} else if (!strncasecmp(irq_res->name, "MMU", 4)) {
+-			irqtag = MMU_IRQ_TAG;
+-		} else if (!strncasecmp(irq_res->name, "GPU", 4)) {
+-			irqtag = GPU_IRQ_TAG;
+-		} else {
+-			dev_err(&pdev->dev, "Invalid irq res name: '%s'\n",
+-				irq_res->name);
+-			return -EINVAL;
+-		}
+-#else
+-		irqtag = i;
+-#endif /* CONFIG_OF */
+-		kbdev->irqs[irqtag].irq = irq_res->start;
+-		kbdev->irqs[irqtag].flags = irq_res->flags & IRQF_TRIGGER_MASK;
+-	}
+-
++
++	/* MT6886 describes GPU, MMU, JOB, EVENT in that order. DT IRQs in
++	 * 6.12 must be resolved through the IRQ domain, not pdev resources.
++	 */
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		int irq = platform_get_irq_byname(pdev, names[i]);
++
++		if (irq < 0)
++			return dev_err_probe(kbdev->dev, irq, "Missing %s IRQ\n", names[i]);
++		kbdev->irqs[i].irq = irq;
++		kbdev->irqs[i].flags = irq_get_trigger_type(irq) & IRQF_TRIGGER_MASK;
++	}
+ 	return 0;
+ }
+ 
+@@ -746,7 +733,7 @@
  	}
  
  	filp->private_data = kfile;
@@ -146,7 +216,7 @@
  
  	return 0;
  
-@@ -2463,6 +2463,7 @@
+@@ -2463,6 +2450,7 @@
  }
  
  static const struct file_operations kbase_fops = {
@@ -154,7 +224,7 @@
  	.owner = THIS_MODULE,
  	.open = kbase_open,
  	.release = kbase_release,
-@@ -4772,7 +4773,7 @@
+@@ -4772,7 +4760,7 @@
  	unsigned int i;
  #if defined(CONFIG_REGULATOR)
  	static const char * const regulator_names[] = {
@@ -163,7 +233,7 @@
  	};
  	BUILD_BUG_ON(ARRAY_SIZE(regulator_names) < BASE_MAX_NR_CLOCKS_REGULATORS);
  #endif /* CONFIG_REGULATOR */
-@@ -4856,11 +4857,11 @@
+@@ -4856,11 +4844,11 @@
  #if ((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && \
  	defined(CONFIG_REGULATOR))
  	if (kbdev->nr_regulators > 0) {
@@ -180,7 +250,7 @@
  			goto regulators_probe_defer;
  		}
  	}
-@@ -4901,8 +4902,8 @@
+@@ -4901,8 +4889,8 @@
  	dev_pm_opp_of_remove_table(kbdev->dev);
  #if ((KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE) && \
  	defined(CONFIG_REGULATOR))
@@ -191,7 +261,7 @@
  #endif /* (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE */
  #endif /* CONFIG_PM_OPP */
  
-@@ -5693,18 +5694,17 @@
+@@ -5693,18 +5681,17 @@
  	put_device(kbdev->dev);
  }
  
@@ -212,7 +282,7 @@
  }
  
  void kbase_backend_devfreq_term(struct kbase_device *kbdev)
-@@ -5727,11 +5727,16 @@
+@@ -5727,11 +5714,16 @@
  	return 0;
  }
  
