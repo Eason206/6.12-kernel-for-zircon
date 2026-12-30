@@ -6,6 +6,8 @@ Redmi Note 13 Pro+ / MT6886
 
 **只在 QEMU 里测过，别刷。** 测试里的 A 和 B 是电脑上的两个文件。5.15 回读到 panic 的前提是测试脚本先把模拟器保留内存存下来，下一次启动再交回去。手机的 LK 会不会保留这块内存，目前不知道。
 
+7.3 已在虚拟机跑到 Android 16 的第二阶段 init，5 个启动 APEX 都挂上了。最后卡在 MiTEE KeyMint，没进桌面。[测试记录和 pstore 摘要](docs/slotlab-results.md)
+
 ## 哪一步出过问题
 
 拿原厂 5.15 配原厂 ramdisk，开到 `aee_hangdet` 就挂了。pstore 里第一次看到的是 `kwdt_thread → __arm_smccc_smc`，换成带 EL2 的虚拟机后，变成 `readl` 读了 0x24。

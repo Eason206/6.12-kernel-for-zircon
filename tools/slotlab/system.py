@@ -6,6 +6,9 @@ import struct
 import subprocess as sp
 import tempfile
 from pathlib import Path
+import os
+# Original 32-bit vendor processes require AArch32 emulation.
+os.environ['SLOTLAB_ACCEL']='tcg'
 import run
 
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a locally built 7.3 kernel against the stock zircon A image in QEMU."""
 import argparse
+import re
 from pathlib import Path
 import json
 import runpy
@@ -50,10 +51,12 @@ def main(args):
     args.out.mkdir(parents=True,exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir=args.out.resolve(),prefix='zircon73-'))
     info.update(stock=run.STOCK, candidate=run.NEW, version=ver, board='zircon',
-                accel='TCG', validation='virtual slots only')
+                accel=run.ACCEL, validation='virtual slots only')
     (folder/'inputs.json').write_text(json.dumps(info,indent=2)+'\n')
     print(folder,flush=True)
     if args.stock_android:
+        if run.ACCEL != 'tcg':
+            raise ValueError('Set SLOTLAB_ACCEL=tcg for vendor Android userspace')
         import android
         with tempfile.TemporaryDirectory() as tmp:
             image_file=Path(tmp)/'virtual-B'
@@ -76,9 +79,7 @@ def main(args):
                         == (case != 'duplicate-eint'), 'EINT route validation mismatch')
             for cpu in range(8):
                 expected=374 if cpu < 6 else 1024
-                run.require(any(row.startswith('CPU%d '%cpu) and
-                                row.endswith('capacity=%d'%expected)
-                                for row in log.splitlines()), 'CPU capacity mismatch')
+                run.require(re.search(rf'CPU{cpu} package=\d+ capacity={expected}(?!\d)',log), 'CPU capacity mismatch')
 
 
 if __name__=='__main__':

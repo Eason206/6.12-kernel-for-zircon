@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Diskless checks of a built zircon 7.3 kernel; no Android firmware needed."""
 import argparse
+import re
 import json
 import tempfile
 from pathlib import Path
@@ -40,8 +41,7 @@ def quick(image, init, logs, crash=False):
         run.require(('MT6886 EINT: 147 routes' in log)==(case!='duplicate-eint'),'EINT')
         for i in range(8):
             capacity=374 if i<6 else 1024
-            run.require(any(x.startswith(f'CPU{i} ') and x.endswith(f'capacity={capacity}')
-                            for x in log.splitlines()),'CPU topology mismatch')
+            run.require(re.search(rf'CPU{i} package=\d+ capacity={capacity}(?!\d)',log),'CPU topology mismatch')
         (d/'state.json').write_text(json.dumps(dict(case=case,result=result,sha256=run.digest(kernel))))
         print('PASS',case,d,flush=True)
 

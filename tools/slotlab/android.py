@@ -5,6 +5,9 @@ import argparse
 import json
 import struct
 import tempfile
+import os
+# Original 32-bit vendor processes require AArch32 emulation.
+os.environ['SLOTLAB_ACCEL']='tcg'
 import run
 
 VENDOR='d9427bce88b3ce81c1d496f01f38a356d08575c4ea86a6f88941e68b8ee72634'

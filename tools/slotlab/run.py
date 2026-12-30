@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import os
+import platform
 from pathlib import Path
 import re
 import struct
@@ -61,7 +63,10 @@ def extract(image, slot):
 
 
 MACHINE='virt,gic-version=3'+(',virtualization=on' if os.getenv('SLOTLAB_EL2')=='1' else '')
-VM=['qemu-system-aarch64','-accel','tcg','-cpu','max','-smp','8','-m','2G',
+ACCEL=os.getenv('SLOTLAB_ACCEL','hvf' if platform.system()=='Darwin' and
+                platform.machine()=='arm64' and not os.getenv('SLOTLAB_EL2') else 'tcg')
+require(ACCEL in ('hvf','tcg'),'Unsupported accelerator')
+VM=['qemu-system-aarch64','-accel',ACCEL,'-cpu','host' if ACCEL=='hvf' else 'max','-smp','8','-m','2G',
     '-nodefaults','-display','none','-nic','none','-no-reboot']
 
 
@@ -138,7 +143,7 @@ def guest(d, slot, tag, fault, restore=False, disk=None, avb=''):
         require(fault=='android' and disk.is_file() and not disk.is_symlink(),
                 'requires a local virtual disk file')
         require(',' not in str(disk.resolve()), 'unsupported path')
-        cmd[-1]+=' androidboot.boot_devices=4010000000.pcie androidboot.veritymode=enforcing '+avb
+        cmd[-1]+=' androidboot.boot_devices=4010000000.pcie androidboot.veritymode=enforcing bdev_allow_write_mounted=1 '+avb
         cmd+=['-drive',f'file={disk.resolve()},format=raw,if=none,id=osdisk,snapshot=on',
               '-device','virtio-blk-pci,drive=osdisk,addr=1']
     if fault not in ('no-root','no-store'):
@@ -179,7 +184,7 @@ def observe(d,tag,fault,serial,cmd,restore,deadline,disk):
                 data=serial.read_bytes() if serial.exists() else b''
                 if b'Kernel panic - not syncing' in data and not restore:
                     time.sleep(.5)
-                    if tree!='no-store':
+                    if fault!='no-store':
                         p.communicate(b'pmemsave 0x71000000 0x100000 "ramoops.bin"\nquit\n',timeout=8)
                     return 'panic'
                 if b'INJECT stalled PID1' in data:
@@ -235,7 +240,7 @@ def run(d,case,stock,new,init):
     trees(d)
     (d/'init.cpio').write_bytes(cpio(init))
     (d/'boot_a').write_bytes(stock)
-    result=dict(scenario=case,device='zircon',machine=MACHINE,active='a',trials=0)
+    result=dict(scenario=case,device='zircon',machine=MACHINE,accel=ACCEL,active='a',trials=0)
     def save():
         tmp=d/'state.tmp'
         tmp.write_text(json.dumps(result,indent=2)+'\n')
