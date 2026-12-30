@@ -1,122 +1,9 @@
---- a/drivers/spi/spi-mt65xx.c
-+++ b/drivers/spi/spi-mt65xx.c
-@@ -127,6 +127,7 @@
- 	bool dma_ext;
- 	bool no_need_unprepare;
- 	bool ipm_design;
-+	bool sw_cs;
- };
- 
- /**
-@@ -186,6 +187,16 @@
- 	.ipm_design = true,
- };
- 
-+/* The MT6886 SPI3 node uses the MT6985 IPM and software CS. */
-+#define MT6985_CS_PIN_SEL BIT(18)
-+static const struct mtk_spi_compatible mt6985_compat = {
-+	.need_pad_sel = true,
-+	.enhance_timing = true,
-+	.dma_ext = true,
-+	.ipm_design = true,
-+	.sw_cs = true,
-+};
-+
- static const struct mtk_spi_compatible mt6765_compat = {
- 	.need_pad_sel = true,
- 	.must_tx = true,
-@@ -227,6 +238,7 @@
- };
- 
- static const struct of_device_id mtk_spi_of_match[] = {
-+	{ .compatible = "mediatek,mt6985-spi", .data = &mt6985_compat },
- 	{ .compatible = "mediatek,spi-ipm",
- 		.data = (void *)&mtk_ipm_compat,
- 	},
-@@ -278,6 +290,8 @@
- 
- 	reg_val = readl(mdata->base + SPI_CMD_REG);
- 	reg_val &= ~SPI_CMD_RST;
-+	if (mdata->dev_comp->sw_cs)
-+		reg_val &= ~MT6985_CS_PIN_SEL;
- 	writel(reg_val, mdata->base + SPI_CMD_REG);
- }
- 
-@@ -409,8 +423,13 @@
- 			reg_val &= ~SPI_CMD_SAMPLE_SEL;
- 	}
- 
--	/* set finish and pause interrupt always enable */
--	reg_val |= SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE;
-+	reg_val |= SPI_CMD_FINISH_IE;
-+	if (mdata->dev_comp->sw_cs) {
-+		reg_val |= MT6985_CS_PIN_SEL;
-+		reg_val &= ~SPI_CMD_PAUSE_IE;
-+	} else {
-+		reg_val |= SPI_CMD_PAUSE_IE;
-+	}
- 
- 	/* disable dma mode */
- 	reg_val &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
-@@ -464,15 +483,17 @@
- 	u32 reg_val;
- 	struct mtk_spi *mdata = spi_controller_get_devdata(spi->controller);
- 
-+	u32 select = mdata->dev_comp->sw_cs ? SPI_CMD_CS_POL : SPI_CMD_PAUSE_EN;
-+
- 	if (spi->mode & SPI_CS_HIGH)
- 		enable = !enable;
- 
- 	reg_val = readl(mdata->base + SPI_CMD_REG);
- 	if (!enable) {
--		reg_val |= SPI_CMD_PAUSE_EN;
-+		reg_val |= select;
- 		writel(reg_val, mdata->base + SPI_CMD_REG);
- 	} else {
--		reg_val &= ~SPI_CMD_PAUSE_EN;
-+		reg_val &= ~select;
- 		writel(reg_val, mdata->base + SPI_CMD_REG);
- 		mdata->state = MTK_SPI_IDLE;
- 		mtk_spi_reset(mdata);
-@@ -1147,6 +1168,15 @@
- 
- 	mdata = spi_controller_get_devdata(host);
- 	mdata->dev_comp = device_get_match_data(dev);
-+	if (mdata->dev_comp == &mt6985_compat) {
-+		struct device_node *child __free(device_node) =
-+			of_get_compatible_child(dev->of_node, "goodix,9916r-spi");
-+
-+		/* Do not reparent other, unported controllers on zircon. */
-+		if (!child || !of_device_is_available(child) ||
-+		    !of_machine_is_compatible("mediatek,MT6886"))
-+			return -ENODEV;
-+	}
- 
- 	if (mdata->dev_comp->enhance_timing)
- 		host->mode_bits |= SPI_CS_HIGH;
---- a/drivers/input/touchscreen/goodix_berlin_spi.c
-+++ b/drivers/input/touchscreen/goodix_berlin_spi.c
-@@ -154,12 +154,14 @@
- 
- static const struct spi_device_id goodix_berlin_spi_ids[] = {
- 	{ "gt9916" },
-+	{ "9916r-spi" },
- 	{ },
- };
- MODULE_DEVICE_TABLE(spi, goodix_berlin_spi_ids);
- 
- static const struct of_device_id goodix_berlin_spi_of_match[] = {
- 	{ .compatible = "goodix,gt9916", },
-+	{ .compatible = "goodix,9916r-spi" },
- 	{ }
- };
- MODULE_DEVICE_TABLE(of, goodix_berlin_spi_of_match);
 --- a/drivers/input/touchscreen/goodix_berlin_core.c
 +++ b/drivers/input/touchscreen/goodix_berlin_core.c
-@@ -24,6 +24,9 @@
-  */
+@@ -25,6 +25,9 @@
  
  #include <linux/bitfield.h>
+ #include <linux/export.h>
 +#include <linux/of.h>
 +#include <linux/irq.h>
 +#include <linux/pinctrl/consumer.h>
@@ -133,7 +20,7 @@
  	struct regulator *vddio;
  	struct gpio_desc *reset_gpio;
  	struct touchscreen_properties props;
-@@ -244,6 +250,58 @@
+@@ -246,6 +252,58 @@
  	return -EINVAL;
  }
  
@@ -192,7 +79,7 @@
  static int goodix_berlin_power_on(struct goodix_berlin_core *cd)
  {
  	int error;
-@@ -254,17 +312,17 @@
+@@ -256,17 +314,17 @@
  		return error;
  	}
  
@@ -205,7 +92,7 @@
 -		goto err_vddio_disable;
 -	}
 -
--	/* Vendor waits 15ms for IOVDD to settle */
+-	/* Vendor waits 15ms for AVDD to settle */
 -	usleep_range(15000, 15100);
 +	if (cd->n16u) {
 +		usleep_range(30000, 31000);
@@ -221,7 +108,7 @@
  
  	gpiod_set_value_cansleep(cd->reset_gpio, 0);
  
-@@ -282,7 +340,7 @@
+@@ -284,7 +342,7 @@
  
  err_dev_reset:
  	gpiod_set_value_cansleep(cd->reset_gpio, 1);
@@ -230,7 +117,7 @@
  err_vddio_disable:
  	regulator_disable(cd->vddio);
  	return error;
-@@ -291,7 +349,7 @@
+@@ -293,7 +351,7 @@
  static void goodix_berlin_power_off(struct goodix_berlin_core *cd)
  {
  	gpiod_set_value_cansleep(cd->reset_gpio, 1);
@@ -239,7 +126,7 @@
  	regulator_disable(cd->vddio);
  }
  
-@@ -345,7 +403,22 @@
+@@ -347,7 +405,22 @@
  	ADVANCE_LE16_PARAMS(); /* stylus_freq_num */
  #undef ADVANCE_LE16_PARAMS
  
@@ -262,7 +149,7 @@
  	cd->touch_data_addr = le32_to_cpu(misc->touch_data_addr);
  
  	return 0;
-@@ -613,15 +686,15 @@
+@@ -615,15 +688,15 @@
  	cd->input_dev = input_dev;
  	input_set_drvdata(input_dev, cd);
  
@@ -281,9 +168,9 @@
  	input_set_abs_params(cd->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
  
  	touchscreen_parse_properties(cd->input_dev, true, &cd->props);
-@@ -734,20 +807,27 @@
- 	cd->regmap = regmap;
+@@ -746,20 +819,27 @@
  	cd->irq = irq;
+ 	cd->ic_data = ic_data;
  
 -	cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 -	if (IS_ERR(cd->reset_gpio))
@@ -323,3 +210,117 @@
  
  	error = goodix_berlin_power_on(cd);
  	if (error) {
+--- a/drivers/input/touchscreen/goodix_berlin_spi.c
++++ b/drivers/input/touchscreen/goodix_berlin_spi.c
+@@ -174,6 +174,7 @@
+ 
+ static const struct spi_device_id goodix_berlin_spi_ids[] = {
+ 	{ .name = "gt9897", .driver_data = (long)&gt9897_data },
++	{ .name = "9916r-spi", .driver_data = (long)&gt9916_data },
+ 	{ .name = "gt9916", .driver_data = (long)&gt9916_data },
+ 	{ },
+ };
+@@ -181,6 +182,7 @@
+ 
+ static const struct of_device_id goodix_berlin_spi_of_match[] = {
+ 	{ .compatible = "goodix,gt9897", .data = &gt9897_data },
++	{ .compatible = "goodix,9916r-spi", .data = &gt9916_data },
+ 	{ .compatible = "goodix,gt9916", .data = &gt9916_data },
+ 	{ }
+ };
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -128,6 +128,7 @@
+ 	bool dma_ext;
+ 	bool no_need_unprepare;
+ 	bool ipm_design;
++	bool sw_cs;
+ };
+ 
+ /**
+@@ -189,6 +190,16 @@
+ 	.ipm_design = true,
+ };
+ 
++/* The MT6886 SPI3 node uses the MT6985 IPM and software CS. */
++#define MT6985_CS_PIN_SEL BIT(18)
++static const struct mtk_spi_compatible mt6985_compat = {
++	.need_pad_sel = true,
++	.enhance_timing = true,
++	.dma_ext = true,
++	.ipm_design = true,
++	.sw_cs = true,
++};
++
+ static const struct mtk_spi_compatible mt6765_compat = {
+ 	.need_pad_sel = true,
+ 	.must_tx = true,
+@@ -238,6 +249,7 @@
+ };
+ 
+ static const struct of_device_id mtk_spi_of_match[] = {
++	{ .compatible = "mediatek,mt6985-spi", .data = &mt6985_compat },
+ 	{ .compatible = "mediatek,spi-ipm",
+ 		.data = (void *)&mtk_ipm_compat,
+ 	},
+@@ -292,6 +304,8 @@
+ 
+ 	reg_val = readl(mdata->base + SPI_CMD_REG);
+ 	reg_val &= ~SPI_CMD_RST;
++	if (mdata->dev_comp->sw_cs)
++		reg_val &= ~MT6985_CS_PIN_SEL;
+ 	writel(reg_val, mdata->base + SPI_CMD_REG);
+ }
+ 
+@@ -424,8 +438,13 @@
+ 			reg_val &= ~SPI_CMD_SAMPLE_SEL;
+ 	}
+ 
+-	/* set finish and pause interrupt always enable */
+-	reg_val |= SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE;
++	reg_val |= SPI_CMD_FINISH_IE;
++	if (mdata->dev_comp->sw_cs) {
++		reg_val |= MT6985_CS_PIN_SEL;
++		reg_val &= ~SPI_CMD_PAUSE_IE;
++	} else {
++		reg_val |= SPI_CMD_PAUSE_IE;
++	}
+ 
+ 	/* disable dma mode */
+ 	reg_val &= ~(SPI_CMD_TX_DMA | SPI_CMD_RX_DMA);
+@@ -488,15 +507,17 @@
+ 	u32 reg_val;
+ 	struct mtk_spi *mdata = spi_controller_get_devdata(spi->controller);
+ 
++	u32 select = mdata->dev_comp->sw_cs ? SPI_CMD_CS_POL : SPI_CMD_PAUSE_EN;
++
+ 	if (spi->mode & SPI_CS_HIGH)
+ 		enable = !enable;
+ 
+ 	reg_val = readl(mdata->base + SPI_CMD_REG);
+ 	if (!enable) {
+-		reg_val |= SPI_CMD_PAUSE_EN;
++		reg_val |= select;
+ 		writel(reg_val, mdata->base + SPI_CMD_REG);
+ 	} else {
+-		reg_val &= ~SPI_CMD_PAUSE_EN;
++		reg_val &= ~select;
+ 		writel(reg_val, mdata->base + SPI_CMD_REG);
+ 		mdata->state = MTK_SPI_IDLE;
+ 		mtk_spi_reset(mdata);
+@@ -1197,6 +1218,15 @@
+ 
+ 	mdata = spi_controller_get_devdata(host);
+ 	mdata->dev_comp = device_get_match_data(dev);
++	if (mdata->dev_comp == &mt6985_compat) {
++		struct device_node *child __free(device_node) =
++			of_get_compatible_child(dev->of_node, "goodix,9916r-spi");
++
++		/* Do not reparent other, unported controllers on zircon. */
++		if (!child || !of_device_is_available(child) ||
++		    !of_machine_is_compatible("mediatek,MT6886"))
++			return -ENODEV;
++	}
+ 
+ 	if (mdata->dev_comp->enhance_timing)
+ 		host->mode_bits |= SPI_CS_HIGH;

@@ -241,7 +241,7 @@ int mt6886_eint_init(struct mtk_pinctrl *hw)
 	irq = of_irq_get(np, 0);
 	if (irq <= 0)
 		return irq ?: -EINVAL;
-	e->domain = irq_domain_add_linear(dev->of_node, LINES, &mt6886_domain_ops, e);
+	e->domain = irq_domain_create_linear(dev_fwnode(dev), LINES, &mt6886_domain_ops, e);
 	if (!e->domain)
 		return -ENOMEM;
 	for (i = 0; i < BANKS; i++) {

@@ -18,7 +18,7 @@ NEW = '039be45fa02373ee71870fe1b5977229b5db9e09adea7a6cc77c45ff8691e268'
 KERNEL = {'a': '0dc73dcb7b296c176b0097471c2ba86f98dab4ccdb03ffdc0db48b614c5b4aa9',
           'b': 'd0deaa71b186053679fcfb748472989f39b293ab6b9d2347001b3349e3ed201b'}
 VERSIONS = {'a':'5.15.194-android13-8-00038-g853eb7b6b965-ab15936612', 'b':'6.12.52-zircon-r2'}
-SCENARIOS = ('upgrade','partial','corrupt','no-root','init-exit','hang','early-stop','bad-fb','no-store')
+SCENARIOS = ('upgrade','partial','corrupt','no-root','init-exit','hang','early-stop','bad-fb','no-store','ufs-ready','bus-blocked','duplicate-eint')
 
 
 def require(condition, why):
@@ -69,6 +69,18 @@ def trees(d):
     sp.run(VM+['-machine',MACHINE+',dumpdtb=base.dtb'],cwd=d,check=True,timeout=15)
     sp.run(['dtc','-q','-@','-I','dts','-O','dtb','-o',d/'overlay',HERE/'virt-zircon.dts'],check=True)
     sp.run(['fdtoverlay','-i',d/'base.dtb','-o',d/'no-store.dtb',d/'overlay'],check=True)
+    # Mirror the real zircon cpu-map and capacity hints, preserving QEMU MPIDRs.
+    # This is not a cycle-accurate model of Cortex A55 or A78.
+    dt=d/'no-store.dtb'
+    sp.run(['fdtput','-r',dt,'/cpus/cpu-map'],check=True)
+    for i in range(8):
+        cpu='/cpus/cpu@'+str(i)
+        phandle=sp.check_output(['fdtget','-t','u',dt,cpu,'phandle'],text=True).strip()
+        cluster,core=(0,i) if i<6 else (1,i-6)
+        sp.run(['fdtput','-t','u',dt,cpu,'capacity-dmips-mhz',
+                '374' if cluster==0 else '1024'],check=True)
+        sp.run(['fdtput','-p','-t','u',dt,f'/cpus/cpu-map/cluster{cluster}/core{core}',
+                'cpu',phandle],check=True)
     # Keep the two registers inside the QEMU scratch reservation.
     # This models addressability only, not the actual watchdog or clock.
     if os.getenv('SLOTLAB_WDT') == '1':
@@ -96,21 +108,70 @@ def trees(d):
 def boot(d, slot, tag, fault='normal', restore=False):
     image=(d/('boot_'+slot)).read_bytes()
     (d/'Image').write_bytes(extract(image,slot))
+    return guest(d,slot,tag,fault,restore)
+
+
+def guest(d, slot, tag, fault, restore=False, disk=None, avb=''):
     tree=fault if fault in ('no-store','bad-fb') else 'normal'
     serial=d/(tag+'.log')
     cmd=VM+['-machine',MACHINE,'-kernel','Image','-dtb',tree+'.dtb',
             '-serial','file:'+serial.name,'-monitor','stdio',
             '-append','console=ttyAMA0 panic=0 loglevel=7 androidboot.slot_suffix=_'+slot+
             {'init-exit':' slotlab.fail=userspace','hang':' slotlab.fail=hang'}.get(fault,'')]
+    if fault in ('ufs-ready','bus-blocked'):
+        values={0x70022e10:0xc000004d,0x70022e14:0xc000000d}
+        if fault=='bus-blocked':
+            values[0x70020220]=1<<7
+        for address,value in values.items():
+            cmd+=['-device',f'loader,addr={address:#x},data={value:#x},data-len=4']
+    if fault=='duplicate-eint':
+        bad=d/'duplicate.dtb'
+        bad.write_bytes((d/'normal.dtb').read_bytes())
+        route='/apirq@70030000'
+        cells=sp.check_output(['fdtget','-t','u',bad,route,'mediatek,pins'],text=True).split()
+        cells[4:8]=cells[:4]
+        sp.run(['fdtput','-t','u',bad,route,'mediatek,pins',*cells],check=True)
+        cmd[cmd.index('-dtb')+1]=bad.name
     if fault=='android':
         cmd[-1] += ' androidboot.hardware=mt6886 androidboot.force_normal_boot=1 printk.devkmsg=on'
+    if disk:
+        require(fault=='android' and disk.is_file() and not disk.is_symlink(),
+                'requires a local virtual disk file')
+        require(',' not in str(disk.resolve()), 'unsupported path')
+        cmd[-1]+=' androidboot.boot_devices=4010000000.pcie androidboot.veritymode=enforcing '+avb
+        cmd+=['-drive',f'file={disk.resolve()},format=raw,if=none,id=osdisk,snapshot=on',
+              '-device','virtio-blk-pci,drive=osdisk,addr=1']
     if fault not in ('no-root','no-store'):
         cmd += ['-initrd','init.cpio']
     if fault=='early-stop':
         cmd+=['-S']
     if restore:
         cmd+=['-device','loader,file=ramoops.bin,addr=0x71000000,force-raw=on']
-    deadline=time.monotonic()+(2 if fault=='early-stop' else 40)
+    deadline=time.monotonic()+(2 if fault=='early-stop' else 90 if disk else 60)
+    # Android can request reboot before the monitor can save memory. A
+    # VM-private RAM file allows reading the persistent area even on exit.
+    if disk:
+        cmd[cmd.index('-machine')+1] += ',memory-backend=labram'
+        cmd += ['-object','memory-backend-file,id=labram,mem-path=memory.tmp,size=2G,share=on']
+    try:
+        status=observe(d,tag,fault,serial,cmd,restore,deadline,disk)
+    finally:
+        ram=d/'memory.tmp'
+        if disk and ram.is_file():
+            try:
+                with ram.open('rb') as f:
+                    f.seek(0x71000000 - 0x40000000)
+                    memory=f.read(0x100000)
+                if len(memory)==0x100000 and any(memory):
+                    (d/'ramoops.bin').write_bytes(memory)
+            finally:
+                ram.unlink()
+    if status:
+        return status
+    return parse_log(d,serial,slot,fault)
+
+
+def observe(d,tag,fault,serial,cmd,restore,deadline,disk):
     with (d/(tag+'.monitor')).open('wb') as f, sp.Popen(
             cmd,cwd=d,stdin=sp.PIPE,stdout=f,stderr=f) as p:
         try:
@@ -123,8 +184,11 @@ def boot(d, slot, tag, fault='normal', restore=False):
                     return 'panic'
                 if b'INJECT stalled PID1' in data:
                     deadline=min(deadline,time.monotonic()+2)
+                if disk and b'Kernel panic' not in data and b'init second stage started!' in data:
+                    if b'Failed to init to mitee keymint' in data or b'boot_completed=1' in data:
+                        return 'second-stage'
                 if time.monotonic()>deadline:
-                    if fault=='hang' and b'INJECT stalled PID1' in data:
+                    if (fault=='hang' and b'INJECT stalled PID1' in data) or disk:
                         p.communicate(b'pmemsave 0x71000000 0x100000 "ramoops.bin"\nquit\n',timeout=8)
                     return 'timeout'
                 time.sleep(.08)
@@ -132,6 +196,12 @@ def boot(d, slot, tag, fault='normal', restore=False):
             if p.poll() is None:
                 p.kill()
                 p.wait()
+    if p.returncode:
+        return 'failed'
+    return None
+
+
+def parse_log(d,serial,slot,fault):
     log=serial.read_text(errors='replace')
     # Extract only records actually read by PID 1 through the mounted pstore.
     records=re.compile(r'^PSTORE_BEGIN ([a-zA-Z0-9_-]+)\n(.*?)^PSTORE_END \1$',re.M|re.S)
@@ -142,12 +212,19 @@ def boot(d, slot, tag, fault='normal', restore=False):
               'SLOTLAB_OK','reboot: Power down']
     if slot=='b':
         required+=['zircon_bootlog event=late_init','zircon_bootlog event=poweroff']
+        if fault=='duplicate-eint':
+            required+=['external interrupts unavailable: -22']
+        if fault=='bus-blocked':
+            required+=['UFS power or bus handoff incomplete','UFS_HANDOFF_BOUND=0']
+        if fault=='ufs-ready':
+            required+=['UFS_HANDOFF_BOUND=1']
+            require('UFS power or bus handoff incomplete' not in live,'unexpected UFS rejection')
         if fault=='bad-fb':
             required+=['no matching no-map framebuffer reservation']
             require('zircon-lkfb: N16U' not in live,'accepted invalid framebuffer')
         else:
             required+=['zircon-lkfb: N16U']
-    if p.returncode or not all(s in live for s in required) or any(
+    if not all(s in live for s in required) or any(
             s in live for s in ['Kernel panic','Oops:', 'BUG:', 'WARNING: CPU:']):
         return 'failed'
     return 'ok'

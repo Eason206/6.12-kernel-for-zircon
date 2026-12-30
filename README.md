@@ -1,30 +1,20 @@
-# 6.12 for zircon
+# Linux 7.3 for zircon
 
-给我的 Redmi Note 13 Pro+ 做了个 17T 的移植包，不好适配，进设置一看，安卓 17（全世界都知道吧）。
+Redmi Note 13 Pro+ / MT6886
 
-然后手欠敲了个
+这个分支从原厂 5.15.194 开始测，虚拟 B 槽换成了 `7.3.2-zircon-early`。之前的 6.12 留在 [main](https://github.com/Eason206/6.12-kernel-for-zircon/tree/main)。
 
-```console
-$ uname -r
-5.15.194-android13-8-00038-g853eb7b6b965-ab15936612
-```
+**只在 QEMU 里测过，别刷。** 测试里的 A 和 B 是电脑上的两个文件。5.15 回读到 panic 的前提是测试脚本先把模拟器保留内存存下来，下一次启动再交回去。手机的 LK 会不会保留这块内存，目前不知道。
 
-怎么还有人没从安卓 13 毕业啊（
+## 哪一步出过问题
 
-寻思着给它整个 6.12，拆开底包一数，光 ko 去完重就有 412 个。
+拿原厂 5.15 配原厂 ramdisk，开到 `aee_hangdet` 就挂了。pstore 里第一次看到的是 `kwdt_thread → __arm_smccc_smc`，换成带 EL2 的虚拟机后，变成 `readl` 读了 0x24。
 
-~~突然觉得 5.15 也挺好的~~
+对着 [小米的 hangdet.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/7fa406d0629b399747a34967851e429738a4ca17/drivers/misc/mediatek/aee/hangdet/hangdet.c) 看，0x24 正好是 WDT_NONRST_REG2 的偏移。给虚拟设备树补上 watchdog 和 systimer 两段寄存器窗口，这次模块加载过去了。再往下是 `log_store` 读到空的 SRAM 头。模拟器没跑过小米 LK，这里留着原始报错。
 
----
+## 代码
 
-**别刷。R2 只在电脑上的 QEMU 里测过，没上真机，也进不了 Android。**
+- [编译和复测](docs/7.3.md) · [虚拟槽位测试](tools/slotlab/) · [板级配置](zircon73.config)
+- [Android Common Kernel 7.3.2](https://android.googlesource.com/kernel/common/+/af63e347589d2845d9db5a2775388cdc966b2a12/) · [MiCode zircon-t-oss](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/7fa406d0629b399747a34967851e429738a4ca17)
 
-[测试包在这](https://github.com/Eason206/6.12-kernel-for-zircon/releases/tag/v0.2.0-lab)，解压跑 `bash run.sh`，不用接手机。
-
-Mali 那三个 ko 现在能加载了，UK 版本也跟原机对上了，都是 1.18。至于能不能跑游戏……先等我见到桌面吧。
-
-屏幕暂时沿用 LK 留的画面，触控接了 Goodix 9916R。现在测的是虚拟帧缓冲和模拟的双指数据，实物能不能亮、能不能摸还不知道。
-
-有玩 6886 的佬知道 zircon 的 LK 跳内核前会不会给 UFS 下电吗？我[这块](kernel/drivers/pmdomain/mediatek/mt6886-ufs.c)还指望着它开着。手上有原厂开机串口 log 的话，求个 LK 末尾那几行，打码发 [issue](https://github.com/Eason206/6.12-kernel-for-zircon/issues) 就行，感谢。
-
-[编译](docs/build.md) / [6.12 源码](https://github.com/aosp-mirror/kernel_common/commit/105b5745f1d771060aa9fb7f75821f69bb2298fd) / [小米开源的 5.15](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/7fa406d0629b399747a34967851e429738a4ca17)
+参考了 [xaga 的启动记录器](https://github.com/xaga-android18-7-3-devs/android_kernel_xiaomi_mt6895-android18-7.3/blob/63b577e30d139af058ecd0d0ab52e84712a56df7/drivers/misc/xaga-marker-writer.c) 和 [daumier 的内置驱动方案](https://github.com/SetsuNeko/android_kernel_xiaomi_mt6983-android18-7.3/blob/a8d39805cfcc4bdb3ae00cb782b701a0c0b374e61fa489016efe5b0f9c6cb8c5/docs/daumier_7.3_builtin_port_log.md)。保留 zircon 的 203 个 GPIO、147 条 EINT 映射、N16U 和 Goodix 配置。xaga 的 log_store 地址没往这台上套。

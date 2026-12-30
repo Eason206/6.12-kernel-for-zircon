@@ -68,6 +68,20 @@ int main(void)
 	struct utsname u;
 	uname(&u);
 	printf("SLOTLAB release=%s page=%ld cpus=%s", u.release, sysconf(_SC_PAGESIZE), cpu);
+	for (int i = 0; i < 8; i++) {
+		char path[128], package[20], capacity[20];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", i);
+		if (readfile(path, package, sizeof(package)) < 1)
+			continue;
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+		if (readfile(path, capacity, sizeof(capacity)) < 1)
+			strcpy(capacity, "unknown");
+		package[strcspn(package, "\n")] = 0;
+		capacity[strcspn(capacity, "\n")] = 0;
+		printf("CPU%d package=%s capacity=%s\n", i, package, capacity);
+	}
+	printf("UFS_HANDOFF_BOUND=%d\n",
+	       !access("/sys/bus/platform/drivers/mt6886-ufs-handoff/70022000.power-controller", F_OK));
 	dump_pstore();
 	if (strstr(args, "slotlab.fail=userspace")) {
 		puts("INJECT PID1 exit");

@@ -60,12 +60,28 @@ module_init(register_log);
 module_exit(unregister_log);
 #else
 core_initcall(register_log);
-static int __init zircon_late(void)
+/* Like xaga's stage trace, but leave persistence to the pstore backend.
+ * Never assume that two MTK boards reserve the same physical region.
+ */
+static int __init stage(int id, const char *name)
 {
-	if (atomic_cmpxchg(&phase, 1, 2) == 1)
-		record("late_init");
+	if (atomic_cmpxchg(&phase, id - 1, id) == id - 1)
+		record(name);
 	return 0;
 }
+
+static int __init zircon_postcore(void) { return stage(2, "postcore"); }
+static int __init zircon_arch(void) { return stage(3, "arch"); }
+static int __init zircon_subsys(void) { return stage(4, "subsys"); }
+static int __init zircon_fs(void) { return stage(5, "fs"); }
+static int __init zircon_device(void) { return stage(6, "device"); }
+static int __init zircon_late(void) { return stage(7, "late_init"); }
+
+postcore_initcall_sync(zircon_postcore);
+arch_initcall_sync(zircon_arch);
+subsys_initcall_sync(zircon_subsys);
+fs_initcall_sync(zircon_fs);
+device_initcall_sync(zircon_device);
 late_initcall_sync(zircon_late);
 #endif
 MODULE_LICENSE("GPL");
