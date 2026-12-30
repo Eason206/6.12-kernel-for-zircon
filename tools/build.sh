@@ -41,6 +41,7 @@ append_once drivers/gpu/drm/tiny/Kconfig 'config ZIRCON_LKFB
 	depends on ARCH_MEDIATEK && OF_RESERVED_MEM && DRM_SIMPLEDRM=y'
 append_once drivers/gpu/drm/tiny/Makefile 'obj-$(CONFIG_ZIRCON_LKFB) += zircon-lkfb.o'
 append_once drivers/regulator/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6368-zircon.o'
+append_once drivers/soc/mediatek/Makefile 'obj-$(CONFIG_PINCTRL_MT6886) += zircon_bootlog.o'
 export KCONFIG_CONFIG="$out/.config"
 bash scripts/kconfig/merge_config.sh -m -O "$out" arch/arm64/configs/gki_defconfig "$port/zircon.config"
 kmake() { make -j"${JOBS:-7}" O="$out" "$@"; }
