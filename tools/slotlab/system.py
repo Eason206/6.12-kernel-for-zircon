@@ -50,7 +50,11 @@ def test(images, disk, stock, init, avbtool, output):
                storage=os.getenv('SLOTLAB_DISK','virtio'),
                vold_process="started service 'vold' has pid" in log,
                vold_ready='VoldNativeService::start() completed OK' in log,
-               boot_hal_restarts=log.count("Service 'vendor.boot-hal-1-2' (pid"),
+               boot_hal_starts=log.count("started service 'vendor.boot-hal-1-2' has pid"),
+               boot_hal_exits=log.count("Service 'vendor.boot-hal-1-2' (pid"),
+               metadata_denial=any('hal_bootctl_default' in row and 'unlabeled' in row
+                                   for row in log.splitlines()),
+               tee_device_missing='failed to find an TEE supplicant device' in log,
                boot_hal_hidl='Using HIDL version 1.2 of IBootControl' in log,
                apex_bootstrap='apexd-bootstrap: Activated 5 packages' in log,
                keystore_wait='Waited one second for android.system.keystore2' in log,
