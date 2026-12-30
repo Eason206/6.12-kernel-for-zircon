@@ -7308,10 +7308,10 @@
 +obj-$(CONFIG_PINCTRL_MT6886) += zircon_tee.o
 --- /dev/null
 +++ b/drivers/tee/zircon_tee.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,71 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* MiCode zircon-t-oss drivers/tee/mitee/core.c uses SMC without an OF node.
-+ * Supply only the conduit. Upstream OP-TEE verifies UID, revision, memory
++ * Select the board transport. Upstream OP-TEE verifies UID, revision, memory
 + * and capabilities. Never advertise a usable TEE on a failed probe.
 + */
 +#include <linux/module.h>
@@ -7322,6 +7322,7 @@
 +
 +static const struct property_entry props[] = {
 +	PROPERTY_ENTRY_STRING("method", "smc"),
++	PROPERTY_ENTRY_BOOL("xiaomi,zircon-mitee"),
 +	{}
 +};
 +
@@ -7379,3 +7380,319 @@
 +/* OP-TEE core registers its platform driver at device_initcall. */
 +late_initcall(zircon_tee_init);
 +MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/tee/optee-zircon.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* MT6886 policy applied only after OP-TEE UID, revision and feature checks. */
++#ifndef ZIRCON_OPTEE_POLICY_H
++#define ZIRCON_OPTEE_POLICY_H
++
++#define MITEE_RPC_SHM_GLOBAL 2
++
++static inline bool zircon_reserved_pool(bool mitee, bool reserved)
++{
++	return mitee && reserved;
++}
++
++/* Exclusive end. Reject wraparound and partial pages before any mapping. */
++static inline bool zircon_pool_range(unsigned long start, unsigned long bytes,
++				    unsigned long page, unsigned long *lo,
++				    unsigned long *hi)
++{
++	unsigned long mask = page - 1;
++
++	if (!page || (page & mask) || !start || !bytes ||
++	    start > ~0UL - bytes || start > ~0UL - mask)
++		return false;
++	*lo = (start + mask) & ~mask;
++	*hi = (start + bytes) & ~mask;
++	return *hi > *lo && (*hi - *lo) / page >= 2;
++}
++
++static inline bool zircon_global_request(bool mitee, bool reserved,
++					 unsigned long size, unsigned long pool_size)
++{
++	return mitee && reserved && size && size <= pool_size;
++}
++#endif
+--- a/drivers/tee/optee/optee_private.h
++++ b/drivers/tee/optee/optee_private.h
+@@ -13,6 +13,7 @@
+ #include <linux/semaphore.h>
+ #include <linux/tee_core.h>
+ #include <linux/types.h>
++#include <linux/xarray.h>
+ #include "optee_msg.h"
+ 
+ #define DRIVER_NAME "optee"
+@@ -133,6 +134,9 @@
+  * @memremaped_shm:	virtual address of memory in shared memory pool
+  * @sec_caps:		secure world capabilities defined by
+  *			OPTEE_SMC_SEC_CAP_* in optee_smc.h
++ * @zircon_mitee:       legacy MT6886 SMC protocol
++ * @zircon_pool_bytes:  negotiated reserved memory extent
++ * @zircon_global:      outstanding MiTEE global memory references
+  * @notif_irq:		interrupt used as async notification by OP-TEE or 0
+  * @optee_pcpu:		per_cpu optee instance for per cpu work or NULL
+  * @notif_pcpu_wq:	workqueue for per cpu asynchronous notification or NULL
+@@ -140,6 +144,9 @@
+  * @notif_cpuhp_state:	CPU hotplug state assigned for pcpu interrupt management
+  */
+ struct optee_smc {
++	bool zircon_mitee;
++	size_t zircon_pool_bytes;
++	struct xarray zircon_global;
+ 	optee_invoke_fn *invoke_fn;
+ 	void *memremaped_shm;
+ 	u32 sec_caps;
+--- a/drivers/tee/optee/smc_abi.c
++++ b/drivers/tee/optee/smc_abi.c
+@@ -30,6 +30,7 @@
+ #include "optee_private.h"
+ #include "optee_smc.h"
+ #include "optee_rpc_cmd.h"
++#include "../optee-zircon.h"
+ #include <linux/kmemleak.h>
+ #define CREATE_TRACE_POINTS
+ #include "optee_trace.h"
+@@ -646,7 +647,26 @@
+  * the current task.
+  */
+ 
++/* MiCode drivers/tee/mitee/rpc.c defines type 2 for page-aligned
++ * global buffers. Use the 7.3 shared memory allocator and track ownership.
++ */
++static void zircon_global_release(struct optee *optee)
++{
++	struct tee_shm *shm;
++	unsigned long index;
++
++	if (!optee->smc.zircon_mitee)
++		return;
++	xa_for_each(&optee->smc.zircon_global, index, shm) {
++		shm = xa_erase(&optee->smc.zircon_global, index);
++		if (shm)
++			tee_shm_free(shm);
++	}
++	xa_destroy(&optee->smc.zircon_global);
++}
++
+ static void handle_rpc_func_cmd_shm_free(struct tee_context *ctx,
++					 struct optee *optee,
+ 					 struct optee_msg_arg *arg)
+ {
+ 	struct tee_shm *shm;
+@@ -667,8 +687,17 @@
+ 	case OPTEE_RPC_SHM_TYPE_KERNEL:
+ 		tee_shm_free(shm);
+ 		break;
++	case MITEE_RPC_SHM_GLOBAL:
++		if (!optee->smc.zircon_mitee ||
++		    !xa_erase(&optee->smc.zircon_global, (unsigned long)shm)) {
++			arg->ret = TEEC_ERROR_BAD_PARAMETERS;
++			return;
++		}
++		tee_shm_free(shm);
++		break;
+ 	default:
+ 		arg->ret = TEEC_ERROR_BAD_PARAMETERS;
++		return;
+ 	}
+ 	arg->ret = TEEC_SUCCESS;
+ }
+@@ -679,6 +708,7 @@
+ 					  struct optee_call_ctx *call_ctx)
+ {
+ 	struct tee_shm *shm;
++	bool global = false;
+ 	size_t sz;
+ 	size_t n;
+ 	struct page **pages;
+@@ -706,6 +736,16 @@
+ 		break;
+ 	case OPTEE_RPC_SHM_TYPE_KERNEL:
+ 		shm = tee_shm_alloc_priv_buf(optee->ctx, sz);
++		break;
++	case MITEE_RPC_SHM_GLOBAL:
++		if (!zircon_global_request(optee->smc.zircon_mitee,
++					   !!optee->smc.memremaped_shm, sz,
++					   optee->smc.zircon_pool_bytes)) {
++			arg->ret = TEEC_ERROR_BAD_PARAMETERS;
++			return;
++		}
++		global = true;
++		shm = tee_shm_alloc_kernel_buf(optee->ctx, sz);
+ 		break;
+ 	default:
+ 		arg->ret = TEEC_ERROR_BAD_PARAMETERS;
+@@ -758,6 +798,11 @@
+ 		arg->params[0].attr = OPTEE_MSG_ATTR_TYPE_TMEM_OUTPUT;
+ 		arg->params[0].u.tmem.buf_ptr = pa;
+ 	}
++	if (global && xa_insert(&optee->smc.zircon_global, (unsigned long)shm,
++				shm, GFP_KERNEL)) {
++		arg->ret = TEEC_ERROR_OUT_OF_MEMORY;
++		goto bad;
++	}
+ 	arg->params[0].u.tmem.size = tee_shm_get_size(shm);
+ 	arg->params[0].u.tmem.shm_ref = (unsigned long)shm;
+ 
+@@ -793,7 +838,7 @@
+ 		handle_rpc_func_cmd_shm_alloc(ctx, optee, arg, call_ctx);
+ 		break;
+ 	case OPTEE_RPC_CMD_SHM_FREE:
+-		handle_rpc_func_cmd_shm_free(ctx, arg);
++		handle_rpc_func_cmd_shm_free(ctx, optee, arg);
+ 		break;
+ 	default:
+ 		optee_rpc_cmd(ctx, optee, arg);
+@@ -1417,7 +1462,8 @@
+ }
+ 
+ static struct tee_shm_pool *
+-optee_config_shm_memremap(optee_invoke_fn *invoke_fn, void **memremaped_shm)
++optee_config_shm_memremap(optee_invoke_fn *invoke_fn, void **memremaped_shm,
++			  size_t *zircon_bytes)
+ {
+ 	union {
+ 		struct arm_smccc_res smccc;
+@@ -1442,8 +1488,19 @@
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
+-	begin = roundup(res.result.start, PAGE_SIZE);
+-	end = rounddown(res.result.start + res.result.size, PAGE_SIZE);
++	if (zircon_bytes) {
++		unsigned long lo, hi;
++
++		if (!zircon_pool_range(res.result.start, res.result.size,
++				       PAGE_SIZE, &lo, &hi))
++			return ERR_PTR(-EINVAL);
++		begin = lo;
++		end = hi;
++		*zircon_bytes = hi - lo;
++	} else {
++		begin = roundup(res.result.start, PAGE_SIZE);
++		end = rounddown(res.result.start + res.result.size, PAGE_SIZE);
++	}
+ 	paddr = begin;
+ 	size = end - begin;
+ 
+@@ -1518,11 +1575,12 @@
+ 	 * reference counters and also avoid wild pointers in secure world
+ 	 * into the old shared memory range.
+ 	 */
+-	if (!optee->rpc_param_count)
++	if (!optee->smc.zircon_mitee && !optee->rpc_param_count)
+ 		optee_disable_shm_cache(optee);
+ 
+ 	optee_smc_notif_uninit_irq(optee);
+ 
++	zircon_global_release(optee);
+ 	optee_remove_common(optee);
+ 
+ 	if (optee->smc.memremaped_shm)
+@@ -1542,7 +1600,7 @@
+ {
+ 	struct optee *optee = platform_get_drvdata(pdev);
+ 
+-	if (!optee->rpc_param_count)
++	if (!optee->smc.zircon_mitee && !optee->rpc_param_count)
+ 		optee_disable_shm_cache(optee);
+ }
+ 
+@@ -1738,6 +1796,9 @@
+ 	struct tee_context *ctx;
+ 	u32 max_notif_value;
+ 	u32 arg_cache_flags;
++	bool mitee = device_property_read_bool(&pdev->dev, "xiaomi,zircon-mitee") &&
++		     of_machine_is_compatible("mediatek,MT6886") && !pdev->dev.of_node;
++	size_t pool_bytes = 0;
+ 	u32 sec_caps;
+ 	int rc;
+ 
+@@ -1770,7 +1831,11 @@
+ 	/*
+ 	 * Try to use dynamic shared memory if possible
+ 	 */
+-	if (sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM) {
++	/* MiTEE uses the original CALL_WITH_ARG and a reserved pool if present. */
++	if (mitee)
++		rpc_param_count = 0;
++	if ((sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM) &&
++	    !zircon_reserved_pool(mitee, sec_caps & OPTEE_SMC_SEC_CAP_HAVE_RESERVED_SHM)) {
+ 		/*
+ 		 * If we have OPTEE_SMC_SEC_CAP_RPC_ARG we can ask
+ 		 * optee_get_msg_arg() to pre-register (by having
+@@ -1784,7 +1849,7 @@
+ 		 * This means that optee_smc_do_call_with_arg() will use
+ 		 * OPTEE_SMC_CALL_WITH_REGD_ARG for pre-registered pages.
+ 		 */
+-		if (sec_caps & OPTEE_SMC_SEC_CAP_RPC_ARG)
++		if (!mitee && (sec_caps & OPTEE_SMC_SEC_CAP_RPC_ARG))
+ 			arg_cache_flags = OPTEE_SHM_ARG_SHARED;
+ 		else
+ 			arg_cache_flags = OPTEE_SHM_ARG_ALLOC_PRIV;
+@@ -1810,7 +1875,8 @@
+ 		 */
+ 		arg_cache_flags = OPTEE_SHM_ARG_SHARED |
+ 				  OPTEE_SHM_ARG_ALLOC_PRIV;
+-		pool = optee_config_shm_memremap(invoke_fn, &memremaped_shm);
++		pool = optee_config_shm_memremap(invoke_fn, &memremaped_shm,
++						mitee ? &pool_bytes : NULL);
+ 	}
+ 
+ 	if (IS_ERR(pool))
+@@ -1825,6 +1891,13 @@
+ 	optee_msg_get_os_revision(invoke_fn, &optee->revision);
+ 
+ 	optee->ops = &optee_ops;
++	optee->smc.zircon_mitee = mitee;
++	if (mitee) {
++		xa_init(&optee->smc.zircon_global);
++		optee->smc.zircon_pool_bytes = pool_bytes;
++		dev_info(&pdev->dev, "zircon MiTEE: %s SHM, legacy SMC arguments\n",
++			 memremaped_shm ? "reserved" : "dynamic");
++	}
+ 	optee->smc.invoke_fn = invoke_fn;
+ 	optee->smc.sec_caps = sec_caps;
+ 	optee->rpc_param_count = rpc_param_count;
+@@ -1896,16 +1969,18 @@
+ 	 * kexec booting from an older kernel that did not properly cleanup the
+ 	 * shm cache.
+ 	 */
+-	optee_disable_unmapped_shm_cache(optee);
++	/* Stock MiTEE does not implement the optional SHM cache protocol. */
++	if (!mitee)
++		optee_disable_unmapped_shm_cache(optee);
+ 
+ 	/*
+ 	 * Only enable the shm cache in case we're not able to pass the RPC
+ 	 * arg struct right after the normal arg struct.
+ 	 */
+-	if (!optee->rpc_param_count)
++	if (!optee->smc.zircon_mitee && !optee->rpc_param_count)
+ 		optee_enable_shm_cache(optee);
+ 
+-	if (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM)
++	if (!mitee && (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM))
+ 		pr_info("dynamic shared memory is enabled\n");
+ 
+ 	rc = tee_device_register(optee->teedev);
+@@ -1928,13 +2003,14 @@
+ 	return 0;
+ 
+ err_disable_shm_cache:
+-	if (!optee->rpc_param_count)
++	if (!optee->smc.zircon_mitee && !optee->rpc_param_count)
+ 		optee_disable_shm_cache(optee);
+ 	optee_smc_notif_uninit_irq(optee);
+ 	optee_unregister_devices();
+ err_notif_uninit:
+ 	optee_notif_uninit(optee);
+ err_close_ctx:
++	zircon_global_release(optee);
+ 	teedev_close_context(ctx);
+ err_supp_uninit:
+ 	rpmb_dev_put(optee->rpmb_dev);

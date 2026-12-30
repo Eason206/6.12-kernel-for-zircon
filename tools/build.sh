@@ -13,6 +13,9 @@ fi
 if ! patch --dry-run --silent -R -f -p1 < "$port/patches/n16u-touch.patch" >/dev/null; then
     patch --forward -p1 < "$port/patches/n16u-touch.patch"
 fi
+if ! patch --dry-run --silent -R -f -p1 < "$port/patches/mitee73.patch" >/dev/null; then
+    patch --forward -p1 < "$port/patches/mitee73.patch"
+fi
 cp -R "$port/kernel/." .
 append_once() {
     if ! grep -qxF "${2%%$'\n'*}" "$1"; then printf '\n%s\n' "$2" >> "$1"; fi

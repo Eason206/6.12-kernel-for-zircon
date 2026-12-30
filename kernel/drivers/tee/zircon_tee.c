@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* MiCode zircon-t-oss drivers/tee/mitee/core.c uses SMC without an OF node.
- * Supply only the conduit. Upstream OP-TEE verifies UID, revision, memory
+ * Select the board transport. Upstream OP-TEE verifies UID, revision, memory
  * and capabilities. Never advertise a usable TEE on a failed probe.
  */
 #include <linux/module.h>
@@ -11,6 +11,7 @@
 
 static const struct property_entry props[] = {
 	PROPERTY_ENTRY_STRING("method", "smc"),
+	PROPERTY_ENTRY_BOOL("xiaomi,zircon-mitee"),
 	{}
 };
 
