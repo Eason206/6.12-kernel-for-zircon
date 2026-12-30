@@ -84,3 +84,15 @@ python3 tools/verify.py "$OUT"
 本次启用 tee、optee 和单独的 zircon_tee 模块。小米公开驱动使用 SMC 且不依赖标准 OP-TEE 节点。适配模块仅在 MT6886、PSCI SMC 且没有现存 OP-TEE 节点时尝试注册，保留上游固件身份与能力检查。它不能提供 MiTEE 固件，不能证明 KeyMint 可用。QEMU 不具备该硬件，不能把 zircon_tee 放进虚拟机必选模块清单。测试会单独检查其拒绝行为。
 
 Kbase 对每个 MFG 域等待最多 20 毫秒，电源或总线未准备好时延后探测，未新增未验证的电源寄存器写入。尚缺完整 GPUEB 上电流程。仅供离线开发，禁止刷机。
+
+### 检查首阶段内置配置和虚拟中断
+
+参考 [SetsuNeko 的 daumier 移植记录](https://github.com/SetsuNeko/android_kernel_xiaomi_mt6983-android18-7.3/blob/a8d39805cfcc4bdb3ae00cb782b701a0c0b374e61fa489016efe5b0f9c6cb8c5/docs/daumier_7.3_builtin_port_log.md) 中的虚拟 EINT 排查方法。在 board.py 合并原机 DTB 和 DTBO 后执行：
+
+```sh
+python3 tools/check-early.py work/build/Image work/build/target/zircon.dtb
+```
+
+daumier 的 SPMI RCS 用 EINT 243，zircon 的编号范围是 0–242。实际 RCS 走 215（bank 4，bit 16），超出 203 个普通 GPIO 的范围。Goodix 走 96（bank 1，bit 11）。脚本核对中断父节点、路由和 Image 内嵌配置。通过只说明静态接线和配置符合预期。当前 PMIF 只做轮询读写，尚未实现 RCS 子中断分发。
+
+GPU 方面，daumier 使用 G710 和 r32p1。zircon 保留匹配原厂用户态的 G610 r38p1。后续要接 GPUEB 通信、GPUFreq 供电回调和 GED，不能把等待电源状态当成主动上电。参考项目使用的 Microtrust 和 Trustonic 栈也不能代替本机 MiTEE。
