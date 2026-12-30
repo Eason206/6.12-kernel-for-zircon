@@ -137,6 +137,12 @@ def guest(d, slot, tag, fault, restore=False, disk=None, avb=''):
         cells[4:8]=cells[:4]
         sp.run(['fdtput','-t','u',bad,route,'mediatek,pins',*cells],check=True)
         cmd[cmd.index('-dtb')+1]=bad.name
+    if fault=='tee-no-smc':
+        # Exercise the SMC guard with a synthetic N16U compatible and no EL3.
+        panel='/slotlab-n16u'
+        sp.run(['fdtput','-c',d/'normal.dtb',panel],check=True)
+        sp.run(['fdtput','-t','s',d/'normal.dtb',panel,'compatible',
+                'n16u_42_02_0a_dsc_vdo,lcm'],check=True)
     if fault=='android':
         cmd[-1] += ' androidboot.hardware=mt6886 androidboot.force_normal_boot=1 printk.devkmsg=on'
     if disk:
@@ -144,8 +150,17 @@ def guest(d, slot, tag, fault, restore=False, disk=None, avb=''):
                 'requires a local virtual disk file')
         require(',' not in str(disk.resolve()), 'unsupported path')
         cmd[-1]+=' androidboot.boot_devices=4010000000.pcie androidboot.veritymode=enforcing bdev_allow_write_mounted=1 '+avb
-        cmd+=['-drive',f'file={disk.resolve()},format=raw,if=none,id=osdisk,snapshot=on',
-              '-device','virtio-blk-pci,drive=osdisk,addr=1']
+        cmd+=['-drive',f'file={disk.resolve()},format=raw,if=none,id=osdisk,snapshot=on']
+        if os.getenv('SLOTLAB_DISK') == 'ufs':
+            cmd+=['-device','ufs,id=ufs0,addr=1,serial=ZIRCONLAB']
+            # The stock HAL references /dev/block/sdc. Add two volatile
+            # placeholder LUs before the virtual user LUN, never host drives.
+            for i in range(2):
+                cmd+=['-blockdev',f'driver=null-co,node-name=aux{i},size=16777216',
+                      '-device',f'ufs-lu,bus=ufs0,drive=aux{i},lun={i}']
+            cmd+=['-device','ufs-lu,bus=ufs0,drive=osdisk,lun=2']
+        else:
+            cmd+=['-device','virtio-blk-pci,drive=osdisk,addr=1']
     if fault not in ('no-root','no-store'):
         cmd += ['-initrd','init.cpio']
     if fault=='early-stop':
@@ -180,6 +195,7 @@ def observe(d,tag,fault,serial,cmd,restore,deadline,disk):
     with (d/(tag+'.monitor')).open('wb') as f, sp.Popen(
             cmd,cwd=d,stdin=sp.PIPE,stdout=f,stderr=f) as p:
         try:
+            keymint_at = None
             while p.poll() is None:
                 data=serial.read_bytes() if serial.exists() else b''
                 if b'Kernel panic - not syncing' in data and not restore:
@@ -190,8 +206,13 @@ def observe(d,tag,fault,serial,cmd,restore,deadline,disk):
                 if b'INJECT stalled PID1' in data:
                     deadline=min(deadline,time.monotonic()+2)
                 if disk and b'Kernel panic' not in data and b'init second stage started!' in data:
-                    if b'Failed to init to mitee keymint' in data or b'boot_completed=1' in data:
-                        return 'second-stage'
+                    if b'boot_completed=1' in data:
+                        return 'boot-completed-marker'
+                    if b'Failed to init to mitee keymint' in data:
+                        if keymint_at is None:
+                            keymint_at = time.monotonic()
+                        elif time.monotonic()-keymint_at >= 30:
+                            return 'keymint-stalled'
                 if time.monotonic()>deadline:
                     if (fault=='hang' and b'INJECT stalled PID1' in data) or disk:
                         p.communicate(b'pmemsave 0x71000000 0x100000 "ramoops.bin"\nquit\n',timeout=8)

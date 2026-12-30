@@ -47,7 +47,15 @@ def test(images, disk, stock, init, avbtool, output):
     records=(d/'ramoops.bin').exists()
     state=dict(result=result, kernel=run.digest(kernel),verity_tables=log.count('Built verity table:'),
                first_stage='init first stage started!' in log,second_stage='init second stage started!' in log,
-               vold='VoldNativeService::start() completed OK' in log,
+               storage=os.getenv('SLOTLAB_DISK','virtio'),
+               vold_process="started service 'vold' has pid" in log,
+               vold_ready='VoldNativeService::start() completed OK' in log,
+               boot_hal_restarts=log.count("Service 'vendor.boot-hal-1-2' (pid"),
+               boot_hal_hidl='Using HIDL version 1.2 of IBootControl' in log,
+               apex_bootstrap='apexd-bootstrap: Activated 5 packages' in log,
+               keystore_wait='Waited one second for android.system.keystore2' in log,
+               zygote_started="started service 'zygote' has pid" in log,
+               surfaceflinger_started="started service 'surfaceflinger' has pid" in log,
                keymint_failure='Failed to init to mitee keymint' in log,
                fallback=run.boot(d,'a','recovery','normal',restore=records),
                desktop_verified=False, device_verified=False)

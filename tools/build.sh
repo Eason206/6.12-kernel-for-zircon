@@ -43,10 +43,11 @@ append_once drivers/gpu/drm/sysfb/Kconfig 'config ZIRCON_LKFB
 append_once drivers/gpu/drm/sysfb/Makefile 'obj-$(CONFIG_ZIRCON_LKFB) += zircon-lkfb.o'
 append_once drivers/regulator/Makefile 'obj-$(CONFIG_MT6886_UFS_HANDOFF) += mt6368-zircon.o'
 append_once drivers/soc/mediatek/Makefile 'obj-$(CONFIG_PINCTRL_MT6886) += zircon_bootlog.o'
+append_once drivers/tee/Makefile 'obj-$(CONFIG_PINCTRL_MT6886) += zircon_tee.o'
 export KCONFIG_ALLCONFIG="$port/zircon73.config"
 make O="$out" allnoconfig
 make -k -j"${JOBS:-7}" O="$out" Image
-for key in ARCH_MEDIATEK PINCTRL_MT6886 COMMON_CLK_MT6886 MT6886_UFS_HANDOFF SCSI_UFS_MEDIATEK SPI_MT65XX TOUCHSCREEN_GOODIX_BERLIN_SPI DRM_SIMPLEDRM ZIRCON_LKFB PSTORE_RAM PSTORE_CONSOLE UNIX98_PTYS SECURITY_SELINUX ANDROID_BINDER_IPC VIRTIO_BLK DM_VERITY EROFS_FS SYSCTL BLK_CGROUP CPUSETS_V1 MEMCG; do
+for key in ARCH_MEDIATEK PINCTRL_MT6886 COMMON_CLK_MT6886 MT6886_UFS_HANDOFF SCSI_UFS_MEDIATEK SPI_MT65XX TOUCHSCREEN_GOODIX_BERLIN_SPI DRM_SIMPLEDRM ZIRCON_LKFB PSTORE_RAM PSTORE_CONSOLE UNIX98_PTYS SECURITY_SELINUX ANDROID_BINDER_IPC VIRTIO_BLK DM_VERITY EROFS_FS SYSCTL BLK_CGROUP CPUSETS_V1 MEMCG TEE OPTEE SCSI_UFSHCD_PCI SCSI_UFS_BSG BLK_DEV_BSG; do
     grep -qx "CONFIG_$key=y" "$out/.config" || { echo "Missing $key" >&2; exit 1; }
 done
 cp "$out/arch/arm64/boot/Image" "$out/Image"

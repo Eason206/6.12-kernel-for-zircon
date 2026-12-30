@@ -14,7 +14,7 @@ def quick(image, init, logs, crash=False):
     kernel=image.read_bytes()
     run.require(kernel[56:60]==b'ARMd' and b'Linux version 7.3.2-zircon-early ' in kernel,
                 'wrong kernel image')
-    cases=['ufs-ready','bus-blocked','bad-fb','duplicate-eint']
+    cases=['ufs-ready','bus-blocked','bad-fb','duplicate-eint','tee-no-smc']
     if crash:
         cases.append('init-exit')
     for case in cases:
@@ -39,6 +39,8 @@ def quick(image, init, logs, crash=False):
         run.require(result=='ok',f'{result}: see {d}')
         run.require('event=late_init phase=7' in log,'missing init marker')
         run.require(('MT6886 EINT: 147 routes' in log)==(case!='duplicate-eint'),'EINT')
+        if case=='tee-no-smc':
+            run.require('zircon-tee: no validated secure endpoint' in log, 'unsafe SMC probe')
         for i in range(8):
             capacity=374 if i<6 else 1024
             run.require(re.search(rf'CPU{i} package=\d+ capacity={capacity}(?!\d)',log),'CPU topology mismatch')
