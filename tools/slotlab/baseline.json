@@ -1,0 +1,187 @@
+[
+  {
+    "scenario": "bad-fb",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "ok",
+    "fallback": "ok",
+    "pstore": [],
+    "group": "all"
+  },
+  {
+    "scenario": "corrupt",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 0,
+    "baseline": "ok",
+    "candidate": "rejected",
+    "fallback": "ok",
+    "pstore": [],
+    "group": "all"
+  },
+  {
+    "scenario": "early-stop",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "timeout",
+    "fallback": "ok",
+    "pstore": [],
+    "group": "all"
+  },
+  {
+    "scenario": "hang",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "timeout",
+    "fallback": "ok",
+    "pstore": [
+      "pstore-console-ramoops-0.txt"
+    ],
+    "group": "all"
+  },
+  {
+    "scenario": "init-exit",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "panic",
+    "fallback": "ok",
+    "pstore": [
+      "pstore-console-ramoops-0.txt",
+      "pstore-dmesg-ramoops-0.txt"
+    ],
+    "group": "all"
+  },
+  {
+    "scenario": "no-root",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "panic",
+    "fallback": "ok",
+    "pstore": [
+      "pstore-console-ramoops-0.txt",
+      "pstore-dmesg-ramoops-0.txt"
+    ],
+    "group": "all"
+  },
+  {
+    "scenario": "no-store",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "panic",
+    "fallback": "ok",
+    "pstore": [],
+    "group": "all"
+  },
+  {
+    "scenario": "partial",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "a",
+    "trials": 0,
+    "baseline": "ok",
+    "candidate": "rejected",
+    "fallback": "ok",
+    "pstore": [],
+    "group": "all"
+  },
+  {
+    "scenario": "upgrade",
+    "device": "zircon",
+    "machine": "QEMU virt",
+    "active": "b",
+    "trials": 1,
+    "baseline": "ok",
+    "candidate": "ok",
+    "group": "all"
+  },
+  {
+    "slot": "a",
+    "boot": "panic",
+    "first_stage": true,
+    "second_stage": false,
+    "error": [
+      "[    3.599831][  T112] Kernel panic - not syncing: Oops - Undefined instruction: Fatal exception in interrupt"
+    ],
+    "recovery": "ok",
+    "records": [
+      "pstore-dmesg-ramoops-0.txt",
+      "pstore-console-ramoops-0.txt"
+    ],
+    "group": "android"
+  },
+  {
+    "slot": "b",
+    "boot": "panic",
+    "first_stage": true,
+    "second_stage": false,
+    "error": [
+      "[    2.162481][    T1] init: Failed to insmod '/lib/modules/bootprof.ko' with args '': Exec format error",
+      "[    2.447169][    T1] init: bool android::init::BlockDevInitializer::InitDevices(std::set<std::string>): partition(s) not found in /sys, waiting for their uevent(s): boot_b, metadata, super, vbmeta_b, vbmeta_system_b, vbmeta_vendor_b",
+      "[   12.462491][    T1] init: bool android::init::BlockDevInitializer::InitDevices(std::set<std::string>): partition(s) not found after polling timeout: boot_b, metadata, super, vbmeta_b, vbmeta_system_b, vbmeta_vendor_b",
+      "[   12.464248][    T1] init: Failed to create devices required for first stage mount",
+      "[   12.465909][    T1] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00007f00",
+      "[   12.479954][    T1] ---[ end Kernel panic - not syncing: Attempted to kill init! exitcode=0x00007f00 ]---"
+    ],
+    "recovery": "ok",
+    "records": [
+      "pstore-dmesg-ramoops-0.txt",
+      "pstore-console-ramoops-0.txt"
+    ],
+    "group": "android"
+  },
+  {
+    "machine": "virt,gic-version=3,virtualization=on",
+    "slot": "a",
+    "boot": "panic",
+    "first_stage": true,
+    "second_stage": false,
+    "error": [
+      "[    7.402698][    T1] Kernel panic - not syncing: Oops: Fatal exception",
+      "[    7.443207][    T1] ---[ end Kernel panic - not syncing: Oops: Fatal exception ]---"
+    ],
+    "recovery": "ok",
+    "records": [
+      "pstore-dmesg-ramoops-0.txt",
+      "pstore-dmesg-ramoops-1.txt",
+      "pstore-console-ramoops-0.txt"
+    ],
+    "group": "el2"
+  },
+  {
+    "machine": "virt,gic-version=3,virtualization=on",
+    "slot": "a",
+    "boot": "panic",
+    "first_stage": true,
+    "second_stage": false,
+    "error": [
+      "[    7.865084][T1200001] init: Failed to insmod '/lib/modules/log_store.ko' with args '': Operation not permitted",
+      "[    7.894560][T1200001] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00007f00",
+      "[    7.964574][T1200001] ---[ end Kernel panic - not syncing: Attempted to kill init! exitcode=0x00007f00 ]---"
+    ],
+    "recovery": "ok",
+    "records": [
+      "pstore-dmesg-ramoops-0.txt",
+      "pstore-console-ramoops-0.txt"
+    ],
+    "group": "wdt"
+  }
+]
